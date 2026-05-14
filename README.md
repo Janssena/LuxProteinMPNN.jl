@@ -63,11 +63,28 @@ ps, st = Lux.setup(rng, model)
 sampled_indices, st_new = sample(model, ps, st, input; temperature=0.1f0)
 ```
 
+### 3. Load Pre-trained Weights (Hugging Face Hub)
+
+You can lazily fetch, cache, and instantiate the model populated by canonical official weight distributions with a single command:
+
+```julia
+# Lazily fetch and cache canonical 48-neighbor vanilla weights!
+model, ps, st = ProteinMPNN(:vanilla_48_020)
+
+# Sample using production-ready parameters
+sampled_indices, _ = sample(model, ps, st, input; temperature=0.1f0)
+```
+
+Available factory presets:
+- **Vanilla**: `:vanilla_48_002`, `:vanilla_48_010`, `:vanilla_48_020`, `:vanilla_48_030`
+- **Soluble**: `:soluble_48_002`, `:soluble_48_010`, `:soluble_48_020`, `:soluble_48_030`
+- **CA-only**: `:ca_48_002`, `:ca_48_010`, `:ca_48_020`, `:ca_48_030`
+
 ---
 
 ## Benchmarking
 
-`LuxProteinMPNN.jl` achieves substantial performance improvements over a previous julia implementation (`ProteinMPNN.jl`) through optimized spatial gathers and cached state updates.
+`LuxProteinMPNN.jl` achieves substantial performance improvements over a previous julia implementation (`ProteinMPNN.jl`) through optimized interface and cached state updates.
 
 | Operation | Reference (O(N²)) | Lux (O(N)) Optimized | Speedup |
 | :--- | :--- | :--- | :--- |
