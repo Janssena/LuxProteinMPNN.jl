@@ -186,4 +186,59 @@ using .TestUtils
         @info "Decoder Layer Max Diff" diff_V
         @test TestUtils.lux_to_ref_nodes(lux_V_out) ≈ ref_out_h_V atol=1e-3
     end
+
+    @testset "Advanced Inference Features" begin
+        # Set up a small model instance for testing behavior
+        model = LuxProteinMPNN.ProteinMPNN(node_dims, edge_dims; k_neighbors=K)
+        ps, st = Lux.setup(rng, model)
+        
+        # Set up synthetic input
+        X = randn(Float32, 3, 4, N, B)
+        mask = ones(Float32, N, B)
+        residue_idx = reshape(collect(1:N), N, B)
+        chain_idx = ones(Int, N, B)
+        S = rand(1:20, N, B) # Dummy WT sequence
+        
+        input = ProteinMPNNInput(X, mask, residue_idx, chain_idx, S)
+        
+        @testset "Constrained Sampling" begin
+            # 1. Test omit_AA_mask (Omit amino acid 10 at all positions)
+            omit_AA = zeros(Float32, 21, N, B)
+            omit_AA[10, :, :] .= 1.0f0
+            
+            sampled_S, _ = sample(model, ps, st, input; omit_AA_mask=omit_AA)
+            @test all(sampled_S .!= 10)
+            
+            # 2. Test chain_mask (Lock residues 2 and 4 to their wildtype identities)
+            ch_mask = ones(Float32, N, B)
+            ch_mask[2, 1] = 0.0f0
+            ch_mask[4, 1] = 0.0f0
+            
+            sampled_S_lock, _ = sample(model, ps, st, input; chain_mask=ch_mask)
+            @test sampled_S_lock[2, 1] == input.S[2, 1]
+            @test sampled_S_lock[4, 1] == input.S[4, 1]
+        end
+        
+        @testset "Symmetric Tied Sampling" begin
+            # Establish ties: 1=3=5, and 2=4
+            ties = [[1, 3, 5], [2, 4]]
+            
+            sampled_S_tied, _ = tied_sample(model, ps, st, input; tied_positions=ties)
+            
+            @test sampled_S_tied[1, 1] == sampled_S_tied[3, 1]
+            @test sampled_S_tied[3, 1] == sampled_S_tied[5, 1]
+            @test sampled_S_tied[2, 1] == sampled_S_tied[4, 1]
+        end
+        
+        @testset "Analytical Probing APIs" begin
+            # 1. Unconditional probs extraction
+            unc_logits, _ = unconditional_probs(model, ps, st, input)
+            @test size(unc_logits) == (21, N, B)
+            
+            # 2. Conditional probs extraction
+            cond_logits, _ = conditional_probs(model, ps, st, input)
+            @test size(cond_logits) == (21, N, B)
+        end
+    end
 end
+

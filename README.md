@@ -1,19 +1,15 @@
 # LuxProteinMPNN.jl
 
-[![Build Status](https://github.com/Janssena/LuxProteinMPNN.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/Janssena/LuxProteinMPNN.jl/actions/workflows/CI.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-
 A high-performance, pure Julia port of the **ProteinMPNN** deep learning architecture for robust protein sequence design, built on top of the modern and modular **[Lux.jl](https://github.com/LuxDL/Lux.jl)** framework.
 
-Developed to provide seamless integration with Julia's automatic differentiation and compiling ecosystems, `LuxProteinMPNN.jl` fully supports **[Reactant.jl](https://github.com/EnzymeAD/Reactant.jl)** for high-performance, JIT-compiled XLA model inference.
+Developed to provide seamless integration with Julia's automatic differentiation and compiling ecosystems.
 
 ---
 
 ## Key Features
 
 - **Autoregressive Decoding Optimization**: Implements a highly-optimized $O(N)$ sampling loop that avoids redundant forward computations across decoding steps.
-- **Reactant.jl Support**: Fully compatible with Reactant's compilation tracer. Provides a `reactant_sample` entry point for Compiled-to-Machine-Code XLA execution pipelines.
-- **Verified Numerical Parity**: Formal unit tests verify output parity against the reference implementation to a tolerance of $10^{-6}$.
+- **Verified Numerical Parity**: Formal unit tests verify output parity against the `ProteinMPNN.jl` reference implementation to a tolerance of $10^{-6}$.
 - **Explicit Parameter Architecture**: Utilizes Lux's functional paradigms, keeping parameters `ps` and state `st` isolated for seamless multi-device distribution, fine-tuning, and metadata tracking.
 
 ---
@@ -25,6 +21,8 @@ To install the package, open the Julia REPL, enter the package manager mode by p
 ```julia
 pkg> add https://github.com/Janssena/LuxProteinMPNN.jl.git
 ```
+
+The package will soon be added to the General Julia registry.
 
 ---
 
@@ -50,7 +48,7 @@ input = ProteinMPNNInput(X, mask, residue_idx, chain_idx, nothing)
 
 ### 2. Setup and Sample Sequences
 
-Instantiate the `ProteinMPNN` layer, initialize the parameters, and run the autoregressive sampler:
+Instantiate the `ProteinMPNN` model, initialize the parameters, and run the autoregressive sampler:
 
 ```julia
 using Lux
@@ -65,20 +63,11 @@ ps, st = Lux.setup(rng, model)
 sampled_indices, st_new = sample(model, ps, st, input; temperature=0.1f0)
 ```
 
-### 3. JIT Inference with Reactant
-
-For high-throughput workloads, compile the sampling pipeline to an optimized XLA binary dynamically via Reactant:
-
-```julia
-# Compiles the kernel and executes sampling via Reactant/XLA
-compiled_indices, st_compiled = reactant_sample(model, ps, st, input; temperature=0.1f0)
-```
-
 ---
 
 ## Benchmarking
 
-`LuxProteinMPNN.jl` achieves substantial performance improvements over the original dynamic graph representations through optimized spatial gathers and cached state updates.
+`LuxProteinMPNN.jl` achieves substantial performance improvements over a previous julia implementation (`ProteinMPNN.jl`) through optimized spatial gathers and cached state updates.
 
 | Operation | Reference (O(N²)) | Lux (O(N)) Optimized | Speedup |
 | :--- | :--- | :--- | :--- |
@@ -105,6 +94,7 @@ julia --project test/runtests.jl
 ---
 
 ## Reference
+- Reference implementation: [ProteinMPNN.jl](https://github.com/Janssena/ProteinMPNN.jl)
 - Original ProteinMPNN implementation: [dauparas/ProteinMPNN](https://github.com/dauparas/ProteinMPNN)
 - Publication: Dauparas, J., et al. *"Robust deep learning–based protein sequence design using ProteinMPNN."* Science (2022).
 
