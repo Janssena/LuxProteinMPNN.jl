@@ -81,7 +81,7 @@ function run_benchmarks()
     
     # Lux Features
     print("Lux Features:        ")
-    @time feats = Features.protein_mpnn_features(input)
+    @time feats = LuxProteinMPNN.protein_mpnn_features(input)
     
     # Ref Features
     ref_X = TestUtils.lux_to_ref_coords(input.X)
@@ -97,11 +97,11 @@ function run_benchmarks()
     
     println("\nBenchmarking Encoder Stack...")
     # Prepare Encoder Inputs
-    pos_onehot = ProteinMPNNModel.get_positional_features(input.residue_idx, input.chain_idx, feats.E_idx)
+    pos_onehot = LuxProteinMPNN.get_positional_features(input.residue_idx, input.chain_idx, feats.E_idx)
     h_E0, _ = model.edge_projection((pos_onehot, feats.rbf_full), ps.edge_projection, st.edge_projection)
     h_E0, _ = model.W_e(h_E0, ps.W_e, st.W_e)
     h_V0 = zeros(Float32, node_dims, size(input.X, 3), size(input.X, 4))
-    mask_attend = ProteinMPNNModel.get_mask_attend(input.mask, feats.E_idx)
+    mask_attend = LuxProteinMPNN.get_mask_attend(input.mask, feats.E_idx)
     
     # Lux Encoder
     print("Lux Encoder Stack:   ")

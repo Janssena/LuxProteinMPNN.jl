@@ -1,17 +1,3 @@
-module Inference
-
-using Lux
-using Random
-using OneHotArrays
-using Reactant
-using ..NNOps
-using ..Features
-using ..Alphabet
-using ..ProteinMPNNModel
-using ..Decoder
-
-export score, sample, reactant_sample
-
 """
     score(model::ProteinMPNN, ps, st, input::ProteinMPNNInput)
 
@@ -38,16 +24,16 @@ function sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput;
                 temperature=0.1f0, decoding_order=nothing, rng=Random.default_rng())
     
     # 1. Feature Extraction & Encoding (Constant across sampling steps)
-    atoms = Features.backbone_atoms_with_cb(input.X)
-    E_idx = NNOps.get_knn_indices(atoms.CA, input.mask, model.k_neighbors)
-    rbf_full = Features.coordinate_rbf_features(atoms, E_idx; D_count=16)
+    atoms = backbone_atoms_with_cb(input.X)
+    E_idx = get_knn_indices(atoms.CA, input.mask, model.k_neighbors)
+    rbf_full = coordinate_rbf_features(atoms, E_idx; D_count=16)
     
     K, N, B = size(E_idx)
-    pos_onehot = ProteinMPNNModel.get_positional_features(input.residue_idx, input.chain_idx, E_idx)
+    pos_onehot = get_positional_features(input.residue_idx, input.chain_idx, E_idx)
     
     h_E0, st_edge = model.edge_projection((pos_onehot, rbf_full), ps.edge_projection, st.edge_projection)
     
-    mask_attend = Features.mask_attend_from_mask(input.mask, E_idx)
+    mask_attend = mask_attend_from_mask(input.mask, E_idx)
     C_node = size(ps.W_s.weight, 1)
     h_V0 = zeros(eltype(h_E0), C_node, N, B)
     
@@ -99,11 +85,11 @@ function sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput;
         
         # Update mask_bw: (K, N, B)
         # mask_bw[k, n, b] = 1 if neighbor E_idx[k, n, b] is already decoded
-        mask_bw = NNOps.gather_neighbors(reshape(decoded_mask, 1, N, B), E_idx)
+        mask_bw = gather_neighbors(reshape(decoded_mask, 1, N, B), E_idx)
         mask_bw = dropdims(mask_bw, dims=1) .* mask_attend
         
         # Decoder pass (Optimized O(N) step)
-        (h_V, _, _, _, _, _), st_dec = Decoder.decode_step(model.decoder, (h_V, h_E, h_S, E_idx, input.mask, mask_bw), ps.decoder, st_dec, t_pos)
+        (h_V, _, _, _, _, _), st_dec = decode_step(model.decoder, (h_V, h_E, h_S, E_idx, input.mask, mask_bw), ps.decoder, st_dec, t_pos)
         
         # Get logits for the current step: (21, N, B)
         logits, st_out = model.W_out(h_V, ps.W_out, st_out)
@@ -178,7 +164,7 @@ function reactant_sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput;
     
     # Pre-compile the kernel if needed
     # Pre-generate epsilon and decoding_order
-    atoms = Features.backbone_atoms_with_cb(input.X)
+    atoms = backbone_atoms_with_cb(input.X)
     _, N, B = size(input.X)
     if st.epsilon === nothing || size(st.epsilon) != (21, N, B)
         U = rand(Float32, 21, N, B)
@@ -197,5 +183,3 @@ function reactant_sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput;
     
     return compiled_sample(model, ps, st, input)
 end
-
-end # module

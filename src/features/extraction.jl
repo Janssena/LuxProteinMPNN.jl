@@ -1,10 +1,3 @@
-module Features
-
-using LinearAlgebra
-using Statistics
-using OneHotArrays
-using ..NNOps
-
 const RBF_EDGE_PAIRS = [
     (2, 2), (1, 1), (3, 3), (4, 4), (5, 5),
     (2, 1), (2, 3), (2, 4), (2, 5), (1, 3),
@@ -47,7 +40,7 @@ function backbone_atoms_with_cb(X::AbstractArray{T, 4}) where T
     b = CA .- N
     c = C .- CA
     
-    cross_bc = NNOps.rowwise_cross(b, c)
+    cross_bc = rowwise_cross(b, c)
     
     CB = (-0.58273431f0 .* cross_bc) .+ (0.56802827f0 .* b) .- (0.54067466f0 .* c) .+ CA
     
@@ -69,7 +62,7 @@ function coordinate_rbf_features(atoms::NamedTuple, E_idx::AbstractArray{<:Integ
     
     # 2. Single Gather: (15, N, B) -> (15, K, N, B) -> (3, 5, K, N, B)
     atoms_flat = reshape(atoms_stacked, 15, N, B)
-    atoms_gathered_flat = NNOps.gather_neighbors(atoms_flat, E_idx)
+    atoms_gathered_flat = gather_neighbors(atoms_flat, E_idx)
     atoms_gathered = reshape(atoms_gathered_flat, 3, 5, K, N, B)
     
     # 3. Prepare pairs for vectorized distance calculation
@@ -131,7 +124,7 @@ Output: (K, N, B)
 function mask_attend_from_mask(mask::AbstractArray{T, 2}, E_idx::AbstractArray{<:Integer, 3}) where T
     # mask: (N, B), E_idx: (K, N, B)
     # Gather mask values for neighbors: (1, K, N, B)
-    mask_neighbors = NNOps.gather_neighbors(reshape(mask, 1, size(mask)...), E_idx)
+    mask_neighbors = gather_neighbors(reshape(mask, 1, size(mask)...), E_idx)
     # Final mask: (K, N, B)
     return dropdims(mask_neighbors, dims=1) .* reshape(mask, 1, size(mask)...)
 end
@@ -146,7 +139,7 @@ function protein_mpnn_features(input, k_neighbors::Int=30)
     atoms = backbone_atoms_with_cb(input.X)
     
     # 2. E_idx: (K, N, B) - Nearest neighbors based on CA distances
-    E_idx = NNOps.get_knn_indices(atoms.CA, input.mask, k_neighbors)
+    E_idx = get_knn_indices(atoms.CA, input.mask, k_neighbors)
     
     # 3. RBF features for all 25 atom pairs
     # rbf_full: (16*25, K, N, B)
@@ -154,5 +147,3 @@ function protein_mpnn_features(input, k_neighbors::Int=30)
     
     return (atoms=atoms, E_idx=E_idx, rbf_full=rbf_full)
 end
-
-end # module

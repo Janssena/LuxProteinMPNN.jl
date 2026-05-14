@@ -1,7 +1,3 @@
-module NNOps
-
-using LinearAlgebra
-
 """
     gather_neighbors(h_V::AbstractArray{T, 3}, E_idx::AbstractArray{<:Integer, 3})
 
@@ -100,5 +96,3 @@ function get_knn_indices(X::AbstractArray{T, 3}, mask::AbstractArray{T, 2}, k::I
     end
     return indices
 end
-
-end # module

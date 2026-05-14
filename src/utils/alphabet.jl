@@ -1,7 +1,3 @@
-module Alphabet
-
-using OneHotArrays
-
 const MPNN_ALPHABET = "ACDEFGHIKLMNPQRSTVWYX"
 const AF_ALPHABET = "ARNDCQEGHILKMFPSTWYVX"
 
@@ -24,5 +20,3 @@ function one_hot_aa(indices::AbstractArray{<:Integer}, depth::Integer = 21; T = 
     # indices: (N, B) -> OneHotArray(depth, N, B)
     return OneHotArray(indices, depth)
 end
-
-end # module

@@ -28,7 +28,7 @@ using .TestUtils
     @testset "Features Parity" begin
         # 1. RBF Encode
         D = rand(Float32, K, N, B)
-        lux_rbf = LuxProteinMPNN.Features.rbf_encode(D)
+        lux_rbf = LuxProteinMPNN.rbf_encode(D)
         
         # Ref wants (L, K, C) but rbf_encode in ref takes (D) and returns (..., dc)
         # So it's (K, N, dc) or (L, K, dc)
@@ -41,12 +41,12 @@ using .TestUtils
         # 2. Positional Buckets
         offset = rand(-50:50, K, N, B)
         chain = rand(0:1, K, N, B)
-        lux_buckets = LuxProteinMPNN.Features.positional_buckets(offset, chain)
+        lux_buckets = LuxProteinMPNN.positional_buckets(offset, chain)
         ref_buckets = Ref.positional_buckets(offset[:, :, 1], chain[:, :, 1])
         @test lux_buckets[:, :, 1] == ref_buckets
         
         # 3. Positional One-hot
-        lux_pos_oh = LuxProteinMPNN.Features.positional_onehot(lux_buckets)
+        lux_pos_oh = LuxProteinMPNN.positional_onehot(lux_buckets)
         ref_pos_oh = Ref.positional_onehot(ref_buckets)
         @test collect(permutedims(lux_pos_oh[:, :, :, 1], (2, 3, 1))) == ref_pos_oh
     end
@@ -57,7 +57,7 @@ using .TestUtils
         rbf_dim = 400
         out_dim = edge_dims
         
-        layer = LuxProteinMPNN.Blocks.EdgeProjection(pos_dim, rbf_dim, out_dim)
+        layer = LuxProteinMPNN.EdgeProjection(pos_dim, rbf_dim, out_dim)
         ps, st = Lux.setup(rng, layer)
         
         ref_layer = Ref.EdgeProjectionParams(
@@ -86,7 +86,7 @@ using .TestUtils
     
     @testset "Encoder Layer Parity" begin
         # Initialize Lux Layer
-        layer = LuxProteinMPNN.Encoder.EncoderLayer(node_dims, edge_dims)
+        layer = LuxProteinMPNN.EncoderLayer(node_dims, edge_dims)
         ps, st = Lux.setup(rng, layer)
         
         # Initialize Reference Struct
@@ -141,7 +141,7 @@ using .TestUtils
     end
 
     @testset "Decoder Layer Parity" begin
-        layer = LuxProteinMPNN.Decoder.DecoderLayer(node_dims, edge_dims)
+        layer = LuxProteinMPNN.DecoderLayer(node_dims, edge_dims)
         ps, st = Lux.setup(rng, layer)
         
         ref_dense = Ref.PositionWiseFFParams(
@@ -174,8 +174,8 @@ using .TestUtils
         
         # Prepare "fat" edge for reference model to match 512-dim MLP
         # h_E (128) + h_S_neighbors (128) + h_V_neighbors (128) = 384
-        h_V_neighbors = LuxProteinMPNN.NNOps.gather_neighbors(h_V, E_idx)
-        h_S_neighbors = LuxProteinMPNN.NNOps.gather_neighbors(h_S, E_idx)
+        h_V_neighbors = LuxProteinMPNN.gather_neighbors(h_V, E_idx)
+        h_S_neighbors = LuxProteinMPNN.gather_neighbors(h_S, E_idx)
         ref_h_V_nb = TestUtils.lux_to_ref_edges(h_V_neighbors)
         ref_h_S_nb = TestUtils.lux_to_ref_edges(h_S_neighbors)
         ref_h_E_fat = cat(ref_h_E, ref_h_S_nb, ref_h_V_nb, dims=3)

@@ -1,11 +1,3 @@
-module Encoder
-
-using Lux
-using ..NNOps
-using ..Blocks
-
-export EncoderLayer
-
 struct EncoderLayer{M1, M2, F, N1<:Lux.LayerNorm, N2<:Lux.LayerNorm, N3<:Lux.LayerNorm} <: Lux.AbstractLuxContainerLayer{(:message_mlp, :edge_mlp, :ff_mlp, :norm1, :norm2, :norm3)}
     message_mlp::M1
     edge_mlp::M2
@@ -34,8 +26,8 @@ end
 function (l::EncoderLayer)(inputs::Tuple, ps, st)
     h_V, h_E, E_idx, mask_V, mask_attend = inputs
     
-    h_V_center = NNOps.repeat_node_features(h_V, size(E_idx, 1))
-    h_V_neighbors = NNOps.gather_neighbors(h_V, E_idx)
+    h_V_center = repeat_node_features(h_V, size(E_idx, 1))
+    h_V_neighbors = gather_neighbors(h_V, E_idx)
     
     # Concatenate along channel dimension: (2*Cv + Ce, K, N, B)
     h_EV = cat(h_V_center, h_E, h_V_neighbors, dims=1)
@@ -63,8 +55,8 @@ function (l::EncoderLayer)(inputs::Tuple, ps, st)
     
     # 3. Edge Update
     # Re-compute message input with updated node features
-    h_V2_center = NNOps.repeat_node_features(h_V2, size(E_idx, 1))
-    h_V2_neighbors = NNOps.gather_neighbors(h_V2, E_idx)
+    h_V2_center = repeat_node_features(h_V2, size(E_idx, 1))
+    h_V2_neighbors = gather_neighbors(h_V2, E_idx)
     h_EV2 = cat(h_V2_center, h_E, h_V2_neighbors, dims=1)
     
     h_message_e, st_e = l.edge_mlp(h_EV2, ps.edge_mlp, st.edge_mlp)
@@ -82,5 +74,3 @@ function (l::EncoderLayer)(inputs::Tuple, ps, st)
     
     return (h_V2, h_E2, E_idx, mask_V, mask_attend), new_st
 end
-
-end # module

@@ -1,11 +1,3 @@
-module Decoder
-
-using Lux
-using ..NNOps
-using ..Blocks
-
-export DecoderLayer, decode_step
-
 struct DecoderLayer{M, F, N1<:Lux.LayerNorm, N2<:Lux.LayerNorm} <: Lux.AbstractLuxContainerLayer{(:message_mlp, :ff_mlp, :norm1, :norm2)}
     message_mlp::M
     ff_mlp::F
@@ -32,9 +24,9 @@ function (l::DecoderLayer)(inputs::Tuple, ps, st)
     
     # 1. Prepare message input
     # h_V is (C, N, B)
-    h_V_self = NNOps.repeat_node_features(h_V, size(E_idx, 1))
-    h_V_neighbors = NNOps.gather_neighbors(h_V, E_idx)
-    h_S_neighbors = NNOps.gather_neighbors(h_S, E_idx)
+    h_V_self = repeat_node_features(h_V, size(E_idx, 1))
+    h_V_neighbors = gather_neighbors(h_V, E_idx)
+    h_S_neighbors = gather_neighbors(h_S, E_idx)
     
     # Concatenate along channel dimension: (3*Cv + Ce, K, N, B)
     h_EV = cat(h_V_self, h_E, h_S_neighbors, h_V_neighbors, dims=1)
@@ -163,5 +155,3 @@ function decode_step(l::Lux.Chain, inputs::Tuple, ps, st, t)
     
     return current_inputs, NamedTuple(new_st)
 end
-
-end # module

@@ -1,13 +1,3 @@
-module Blocks
-
-using Lux
-using Random
-using Statistics
-using SpecialFunctions
-using ..NNOps
-
-export PositionWiseFF, MessageMLP, EdgeProjection, gelu_exact
-
 # Exact GeLU as used in ProteinMPNN
 gelu_exact(x::T) where {T<:Number} = T(0.5) * x * (one(T) + erf(x / sqrt(T(2.0))))
 gelu_exact(x::AbstractArray) = gelu_exact.(x)
@@ -74,5 +64,3 @@ function (l::EdgeProjection)(inputs::Tuple, ps, st)
     
     return e_norm, (pos_proj=st_p, edge_proj=st_e, norm=st_n)
 end
-
-end # module
