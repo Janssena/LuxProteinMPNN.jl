@@ -240,5 +240,64 @@ using .TestUtils
             @test size(cond_logits) == (21, N, B)
         end
     end
+
+    @testset "Pre-trained Weight Loading" begin
+        # 1. Verify lazy downloading resolution
+        @testset "Download Checkpoint" begin
+            local_path = download_checkpoint(:vanilla_48_020)
+            @test isfile(local_path)
+        end
+        
+        # 2. Verify high-level factory and structural mapping shape-conformity
+        @testset "Preset Factory Init" begin
+            model_w, ps_w, st_w = LuxProteinMPNN.ProteinMPNN(:vanilla_48_020; node_dims=128, edge_dims=128)
+            
+            @test model_w isa LuxProteinMPNN.ProteinMPNN
+            @test model_w.k_neighbors == 48
+            
+            # Dry-run static setup to assert structure parity
+            ref_ps, ref_st = Lux.setup(Random.default_rng(), model_w)
+            
+            # Enforce shape-conformity assertions
+            @test size(ps_w.W_e.weight) == size(ref_ps.W_e.weight)
+            @test size(ps_w.W_s.weight) == size(ref_ps.W_s.weight)
+            @test size(ps_w.W_out.weight) == size(ref_ps.W_out.weight)
+            
+            @test size(ps_w.encoder.layer_1.message_mlp.layer_1.weight) == size(ref_ps.encoder.layer_1.message_mlp.layer_1.weight)
+            @test size(ps_w.decoder.layer_3.ff_mlp.layer_2.bias) == size(ref_ps.decoder.layer_3.ff_mlp.layer_2.bias)
+            
+            @info "Validated shape-conformity on pretrained vanilla_48_020!"
+        end
+        
+        # 3. Verify actual execution of forward inference passes using loaded weights
+        @testset "Weighted Inference Functional Eval" begin
+            model_w, ps_w, st_w = LuxProteinMPNN.ProteinMPNN(:vanilla_48_020; node_dims=128, edge_dims=128)
+            
+            # Use local test length N_test=60 to ensure enough neighbors exist for k_neighbors=48!
+            N_test = 60 
+            
+            # Construct locally-scoped synthetic structural inputs for inference validation
+            X = randn(Float32, 3, 4, N_test, B)
+            mask = ones(Float32, N_test, B)
+            residue_idx = reshape(collect(1:N_test), N_test, B)
+            chain_idx = ones(Int, N_test, B)
+            S = rand(1:20, N_test, B) # Provide synthetic wildtype sequence for scoring checks
+            eval_input = LuxProteinMPNN.ProteinMPNNInput(X, mask, residue_idx, chain_idx, S)
+            
+            # Run full scoring forward pass
+            scores, _ = score(model_w, ps_w, st_w, eval_input)
+            @test size(scores) == (21, N_test, B)
+            @test !any(isnan, scores)
+            
+            # Run autoregressive sampling pass
+            S_sampled, _ = sample(model_w, ps_w, st_w, eval_input; temperature=0.1f0)
+            @test size(S_sampled) == (N_test, B)
+            @test all(1 .<= S_sampled .<= 21)
+            
+            @info "Successfully executed inference using pretrained vanilla_48_020!"
+        end
+    end
 end
+
+
 
