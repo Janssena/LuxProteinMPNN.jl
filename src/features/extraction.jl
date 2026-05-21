@@ -6,22 +6,71 @@ const RBF_EDGE_PAIRS = [
     (4, 1), (5, 1), (3, 5), (4, 5), (3, 4),
 ]
 
-"""
-    rbf_encode(D::AbstractArray{T}; D_min=2.0f0, D_max=22.0f0, D_count=16)
+# Precomputed RBF centers and bandwidth for default parameters (D_min=2, D_max=22, D_count=16)
+const _RBF_MU = Float32[range(2.0f0, 22.0f0, 16)...]
+const _RBF_SIGMA = (22.0f0 - 2.0f0) / 16
 
-Radial Basis Function encoding for distances.
-Output dimension: (D_count, ...)
+# Physical constants
+const CB_A = -0.58273431f0
+const CB_B = 0.56802827f0
+const CB_C = -0.54067466f0
+
 """
-function rbf_encode(D::AbstractArray{T}; D_min=2.0f0, D_max=22.0f0, D_count=16) where T
-    D_mu = collect(LinRange(T(D_min), T(D_max), D_count))
-    D_sigma = T(D_max - D_min) / T(D_count)
-    
-    # Reshape D to (1, ...) and D_mu to (D_count, 1, ...) for broadcasting
-    D_reshaped = reshape(D, 1, size(D)...)
-    D_mu_reshaped = reshape(D_mu, D_count, ntuple(_ -> 1, ndims(D))...)
-    
-    x = (D_reshaped .- D_mu_reshaped) ./ D_sigma
-    return exp.(-(x .* x))
+    rbf_encode(D::AbstractArray{T}) where T
+
+Radial Basis Function encoding for distances using precomputed centers and bandwidth.
+Default parameters: `D_min=2.0`, `D_max=22.0`, `D_count=16`.
+Output dimension: `(16, ...)`
+
+For custom parameters, use `rbf_encode(D, D_min, D_max, D_count)`.
+"""
+function rbf_encode(D::AbstractArray{T}) where T
+    mu = T.(_RBF_MU)
+    sigma = T(_RBF_SIGMA)
+    D_r = reshape(D, 1, size(D)...)
+    mu_r = reshape(mu, 16, 1, 1, 1)
+    return @. exp(-abs2((D_r - mu_r) / sigma))
+end
+
+"""
+    rbf_encode(D::AbstractArray{T}, D_min::T, D_max::T, D_count::Integer) where T
+
+RBF encoding with user-defined centers and bandwidth.
+"""
+function rbf_encode(D::AbstractArray{T}, D_min::T, D_max::T, D_count::Integer) where T
+    mu = collect(range(D_min, D_max, D_count))
+    sigma = (D_max - D_min) / D_count
+    D_r = reshape(D, 1, size(D)...)
+    mu_r = reshape(mu, D_count, 1, 1, 1)
+    return @. exp(-abs2((D_r - mu_r) / sigma))
+end
+
+"""
+    rbf_encode!(out::AbstractArray{T}, D::AbstractArray{T}) where T
+
+In-place RBF encoding using precomputed constants.
+"""
+function rbf_encode!(out::AbstractArray{T}, D::AbstractArray{T}) where T
+    mu = T.(_RBF_MU)
+    sigma = T(_RBF_SIGMA)
+    D_r = reshape(D, 1, size(D)...)
+    mu_r = reshape(mu, 16, 1, 1, 1)
+    @. out = exp(-abs2((D_r - mu_r) / sigma))
+    return out
+end
+
+"""
+    rbf_encode!(out::AbstractArray{T}, D::AbstractArray{T}, D_min::T, D_max::T, D_count::Integer) where T
+
+In-place RBF encoding with user-defined parameters.
+"""
+function rbf_encode!(out::AbstractArray{T}, D::AbstractArray{T}, D_min::T, D_max::T, D_count::Integer) where T
+    mu = collect(range(D_min, D_max, D_count))
+    sigma = (D_max - D_min) / D_count
+    D_r = reshape(D, 1, size(D)...)
+    mu_r = reshape(mu, D_count, 1, 1, 1)
+    @. out = exp(-abs2((D_r - mu_r) / sigma))
+    return out
 end
 
 """
@@ -42,7 +91,7 @@ function backbone_atoms_with_cb(X::AbstractArray{T, 4}) where T
     
     cross_bc = rowwise_cross(b, c)
     
-    CB = (-0.58273431f0 .* cross_bc) .+ (0.56802827f0 .* b) .- (0.54067466f0 .* c) .+ CA
+    CB = @. (T(CB_A) * cross_bc) + (T(CB_B) * b) - (T(CB_C) * c) + CA
     
     return (N=N, CA=CA, C=C, O=O, CB=CB)
 end
@@ -82,7 +131,7 @@ function coordinate_rbf_features(atoms::NamedTuple, E_idx::AbstractArray{<:Integ
     dist = dropdims(sqrt.(sum(abs2, diff, dims=1) .+ 1f-6), dims=1) # (25, K, N, B)
     
     # 5. RBF Encode and Reshape: (D_count, 25, K, N, B) -> (D_count * 25, K, N, B)
-    rbf_out = rbf_encode(dist; D_count=D_count)
+    rbf_out = rbf_encode(dist, eltype(dist)(2.0), eltype(dist)(22.0), D_count)
     
     return reshape(rbf_out, D_count * 25, K, N, B)
 end
@@ -102,16 +151,21 @@ function positional_buckets(offset_neighbors::AbstractArray{<:Integer, 3}, chain
 end
 
 """
-    positional_onehot(pos_buckets::AbstractArray{<:Integer, 3}; max_relative_feature::Integer = 32)
+    positional_onehot(pos_buckets::AbstractArray{<:Integer, 3}, ::Type{T}=Float32; max_relative_feature::Integer = 32) where T
 
-One-hot encoding for positional buckets.
+One-hot encoding for positional buckets. Returns array of type `T`
+to avoid slow OneHotArray × T matmul in Lux Dense.
 Output dimensions: (66, K, N, B)
 """
 
-function positional_onehot(pos_buckets::AbstractArray{<:Integer, 3}; max_relative_feature::Integer = 32)
+function positional_onehot(pos_buckets::AbstractArray{<:Integer, 3}, ::Type{T}=Float32; max_relative_feature::Integer = 32) where T
     classes = 2 * Int(max_relative_feature) + 2
-    # Output: OneHotArray(classes, K, N, B)
-    return OneHotArray(pos_buckets .+ 1, classes)
+    K, N, B = size(pos_buckets)
+    out = zeros(T, classes, K, N, B)
+    @inbounds for b in 1:B, n in 1:N, k in 1:K
+        out[pos_buckets[k, n, b] + 1, k, n, b] = one(T)
+    end
+    return out
 end
 
 """
@@ -121,12 +175,12 @@ Compute the attendance mask from the residue mask.
 Input: mask (N, B), E_idx (K, N, B)
 Output: (K, N, B)
 """
-function mask_attend_from_mask(mask::AbstractArray{T, 2}, E_idx::AbstractArray{<:Integer, 3}) where T
+function mask_attend_from_mask(mask::AbstractArray{Bool, 2}, E_idx::AbstractArray{<:Integer, 3})
     # mask: (N, B), E_idx: (K, N, B)
     # Gather mask values for neighbors: (1, K, N, B)
     mask_neighbors = gather_neighbors(reshape(mask, 1, size(mask)...), E_idx)
     # Final mask: (K, N, B)
-    return dropdims(mask_neighbors, dims=1) .* reshape(mask, 1, size(mask)...)
+    return dropdims(mask_neighbors, dims=1) .& reshape(mask, 1, size(mask)...)
 end
 
 """

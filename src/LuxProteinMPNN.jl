@@ -1,20 +1,20 @@
 module LuxProteinMPNN
 
-using Lux
+import Lux
+import Random
+import SafeTensors
+import HuggingFaceApi
+
 using LinearAlgebra
 using Statistics
 using SpecialFunctions
-using Random
-using OneHotArrays
-using SafeTensors
-using HuggingFaceApi
 
 include("utils/nn_ops.jl")
-include("utils/alphabet.jl")
 include("features/extraction.jl")
-include("layers/blocks.jl")
-include("layers/encoder.jl")
-include("layers/decoder.jl")
+include("layers/primitives.jl")
+include("layers/edge_projection.jl")
+include("layers/encoder_layer.jl")
+include("layers/decoder_layer.jl")
 include("models/protein_mpnn.jl")
 include("models/weights.jl")
 include("inference.jl")
