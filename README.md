@@ -95,7 +95,7 @@ Available factory presets:
 To run the benchmarking suite in your local environment:
 
 ```bash
-julia --project scripts/benchmark.jl
+julia --project=test scripts/benchmark.jl
 ```
 
 ---
@@ -105,7 +105,7 @@ julia --project scripts/benchmark.jl
 Run the test suite to verify correctness of the internal operations (Edge projections, RBF encodings, and Message Passing Layers) against reference arrays:
 
 ```bash
-julia --project test/runtests.jl
+julia --project=test test/runtests.jl
 ```
 
 ---
