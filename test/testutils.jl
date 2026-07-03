@@ -1,9 +1,3 @@
-module TestUtils
-
-using Lux
-using Random
-using ..LuxProteinMPNN
-
 # Function to sync Lux parameters to ProteinMPNN reference structs
 function sync_params!(ref_obj, lux_ps)
     # This will be specialized for different structs
@@ -92,6 +86,58 @@ function sync_model!(ref_params, lux_ps)
     return ref_params
 end
 
+# --- build a reference-Julia ProteinMPNNParams from Lux params (for benchmarks) ----------------
+# Reference weights are stored transposed relative to Lux (Lux Dense weight is (out, in)).
+_refw(w) = zeros(Float32, reverse(size(w))...)   # (out,in) Lux -> (in,out) ref
+_refv(b) = zeros(Float32, length(b))
+
+ref_ff_from_lux(p) = RefMPNN.PositionWiseFFParams(
+    _refw(p.layer_1.weight), _refv(p.layer_1.bias),
+    _refw(p.layer_2.weight), _refv(p.layer_2.bias))
+
+ref_enc_from_lux(p) = RefMPNN.EncLayerParams(
+    _refw(p.message_mlp.layer_1.weight), _refv(p.message_mlp.layer_1.bias),
+    _refw(p.message_mlp.layer_2.weight), _refv(p.message_mlp.layer_2.bias),
+    _refw(p.message_mlp.layer_3.weight), _refv(p.message_mlp.layer_3.bias),
+    _refw(p.edge_mlp.layer_1.weight), _refv(p.edge_mlp.layer_1.bias),
+    _refw(p.edge_mlp.layer_2.weight), _refv(p.edge_mlp.layer_2.bias),
+    _refw(p.edge_mlp.layer_3.weight), _refv(p.edge_mlp.layer_3.bias),
+    _refv(p.norm1.scale), _refv(p.norm1.bias),
+    _refv(p.norm2.scale), _refv(p.norm2.bias),
+    _refv(p.norm3.scale), _refv(p.norm3.bias),
+    ref_ff_from_lux(p.ff_mlp))
+
+ref_dec_from_lux(p) = RefMPNN.DecLayerParams(
+    _refw(p.message_mlp.layer_1.weight), _refv(p.message_mlp.layer_1.bias),
+    _refw(p.message_mlp.layer_2.weight), _refv(p.message_mlp.layer_2.bias),
+    _refw(p.message_mlp.layer_3.weight), _refv(p.message_mlp.layer_3.bias),
+    _refv(p.norm1.scale), _refv(p.norm1.bias),
+    _refv(p.norm2.scale), _refv(p.norm2.bias),
+    ref_ff_from_lux(p.ff_mlp))
+
+ref_edge_proj_from_lux(p) = RefMPNN.EdgeProjectionParams(
+    _refw(p.pos_proj.weight), _refv(p.pos_proj.bias),
+    _refw(p.edge_proj.weight), _refv(p.norm.scale), _refv(p.norm.bias))
+
+"""
+    ref_params_from_lux(ps; K, num_layers=3) -> RefMPNN.ProteinMPNNParams
+
+Build a reference-Julia `ProteinMPNNParams` shaped from Lux params `ps`, then copy the actual
+values across via `sync_model!`. Lets the RefJulia encoder/decoder/score/sample run from the same
+weights as the Lux model for like-for-like benchmarking.
+"""
+function ref_params_from_lux(ps; K, num_layers=3)
+    refp = RefMPNN.ProteinMPNNParams(
+        ref_edge_proj_from_lux(ps.edge_projection),
+        _refw(ps.W_e.weight), _refv(ps.W_e.bias),
+        _refw(ps.W_s.weight),
+        [ref_enc_from_lux(ps.encoder[Symbol("layer_$i")]) for i in 1:num_layers],
+        [ref_dec_from_lux(ps.decoder[Symbol("layer_$i")]) for i in 1:num_layers],
+        _refw(ps.W_out.weight), _refv(ps.W_out.bias),
+        Int(K))
+    return sync_model!(refp, ps)
+end
+
 # Conversion helper for [C, N, B] to [L, C] for reference nodes
 function lux_to_ref_nodes(h_V)
     # (C, N, B) -> (N, C) (assuming B=1 for single protein tests)
@@ -109,4 +155,3 @@ function lux_to_ref_coords(X)
     return permutedims(X[:, :, :, 1], (3, 2, 1))
 end
 
-end # module
