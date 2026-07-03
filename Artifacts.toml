@@ -1,0 +1,7 @@
+[proteinmpnn_weights]
+git-tree-sha1 = "2fa1e1449997150e07f13ded79e80d3a82f96b79"
+lazy = true
+
+    [[proteinmpnn_weights.download]]
+    sha256 = "ed90980b9802f9c79600962e2fa17aeb42fce7a9826d0ea04bd7c03dc20e42bf"
+    url = "https://github.com/Janssena/LuxProteinMPNN.jl/releases/download/weights-v1/proteinmpnn_weights.tar.gz"
