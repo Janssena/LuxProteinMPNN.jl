@@ -45,10 +45,15 @@ end
 """
     _fused_decoder_message(h_V, h_E, h_S, E_idx, mask_bw_fw, h_V_enc)
 
-GPU-friendly construction of decoder message input — decomposes the fused loop
-into array operations that dispatch to native GPU kernels.
+Construct the decoder message input with channels
+`[h_V_self (C); h_E (Ce); gated h_S_neighbor (C); blended h_V_neighbor (C)]` → `(3C + Ce, K, N, B)`.
 
-Output channels: [h_V_self (C), h_E (Ce), gated h_S_neighbor (C), gated h_V_neighbor (C)]
+`h_S_neighbor` is zeroed where `mask_bw_fw` is false; `h_V_neighbor` blends the current-node
+neighbor (visible positions) with the encoder-node neighbor (masked positions).
+
+The generic method uses array operations (gather + broadcast + `cat`) so it runs on any backend.
+A CPU-only (`Array`) method uses a single fused loop, avoiding the four large temporaries the
+generic path allocates.
 """
 function _fused_decoder_message(h_V::AbstractArray{T, 3}, h_E::AbstractArray{T, 4},
                                 h_S::AbstractArray{T, 3}, E_idx::AbstractArray{<:Integer, 3},
@@ -72,6 +77,38 @@ function _fused_decoder_message(h_V::AbstractArray{T, 3}, h_E::AbstractArray{T, 
     h_V_blend = @. ifelse(m, h_V_nb, h_V_enc_nb)
 
     return cat(h_V_self, h_E, h_S_nb, h_V_blend, dims=1)
+end
+
+# Dispatch on the float arrays being CPU `Array`s; the neighbour-index and boolean-mask arrays
+# are left as `AbstractArray` so a `BitArray` causal mask (produced by `.<` / `.&`) still hits
+# this fast path rather than the generic one.
+function _fused_decoder_message(h_V::Array{T, 3}, h_E::Array{T, 4},
+                                h_S::Array{T, 3}, E_idx::AbstractArray{<:Integer, 3},
+                                mask_bw_fw::AbstractArray{Bool, 3},
+                                h_V_enc::Array{T, 3}) where T
+    C, N, B = size(h_V)
+    K = size(E_idx, 1)
+    Ce = size(h_E, 1)
+    Co = 3C + Ce
+    out = Array{T}(undef, Co, K, N, B)
+    z = zero(T)
+    @inbounds for b in 1:B, n in 1:N, k in 1:K
+        nbr = E_idx[k, n, b]
+        gate = mask_bw_fw[k, n, b]
+        for c in 1:C
+            out[c, k, n, b] = h_V[c, n, b]                              # self
+        end
+        for c in 1:Ce
+            out[C + c, k, n, b] = h_E[c, k, n, b]                       # edge
+        end
+        for c in 1:C
+            out[C + Ce + c, k, n, b] = gate ? h_S[c, nbr, b] : z        # gated h_S neighbor
+        end
+        for c in 1:C
+            out[C + Ce + C + c, k, n, b] = gate ? h_V[c, nbr, b] : h_V_enc[c, nbr, b]  # blend
+        end
+    end
+    return out
 end
 
 
@@ -110,9 +147,7 @@ function decoder_forward_old(l::DecoderLayer, inputs::Tuple, ps, st)
 end
 
 # Core: positional args, returns NamedTuple
-function (l::DecoderLayer)(node, edge, seq, neighbor_idxs, node_mask, causal_mask, enc_node, ps, st)
-    T = eltype(node)
-
+function (l::DecoderLayer)(node::AbstractArray{T}, edge, seq, neighbor_idxs, node_mask, causal_mask, enc_node, ps, st) where T
     # Fused message input: single allocation
     h_EV = _fused_decoder_message(node, edge, seq, neighbor_idxs, causal_mask, enc_node)
 
@@ -126,17 +161,16 @@ function (l::DecoderLayer)(node, edge, seq, neighbor_idxs, node_mask, causal_mas
     dh2, st_f = l.ff_mlp(h_V1, ps.ff_mlp, st.ff_mlp)
     h_V2, st_n2 = l.norm2(h_V1 .+ dh2, ps.norm2, st.norm2)
 
-    if node_mask !== nothing
-        mv = reshape(node_mask, 1, size(node_mask)...)
-        @. h_V2 = ifelse(mv, h_V2, -floatmax(T))
-    end
+    # Zero out padded node outputs (matches the PyTorch reference `h_V = mask_V * h_V`).
+    _apply_node_mask!(h_V2, node_mask)
 
     new_st = (message_mlp = st_m, ff_mlp = st_f, norm1 = st_n1, norm2 = st_n2, scale = st.scale)
 
     return (; node=h_V2, edge, seq, neighbor_idxs, node_mask, causal_mask, enc_node), new_st
 end
 
-# NamedTuple wrapper
+# NamedTuple forward — the full parallel decode (scoring). Used whenever the inputs do NOT carry a
+# decode position `t`.
 (l::DecoderLayer)(inputs::NamedTuple, ps, st) = l(
     inputs.node,
     inputs.edge,
@@ -147,6 +181,18 @@ end
     get(inputs, :enc_node, inputs.node),
     ps, st
 )
+
+# Autoregressive single-step forward (sampling). Dispatch is on the input carrying a `:t` field:
+# this fully-keyed NamedTuple method is more specific than the generic one above, so a decoder
+# `Lux.Chain` fed such inputs runs one `decode_step` per layer natively — no bespoke chain walker.
+# `t` is re-emitted so the next layer in the chain also decodes instead of falling through.
+function (l::DecoderLayer)(inputs::NamedTuple{(:node, :edge, :seq, :neighbor_idxs, :node_mask, :causal_mask, :enc_node, :t)}, ps, st)
+    out, new_st = decode_step(
+        l, inputs.node, inputs.edge, inputs.seq, inputs.neighbor_idxs,
+        inputs.node_mask, inputs.causal_mask, inputs.enc_node, ps, st, inputs.t,
+    )
+    return merge(out, (; t = inputs.t)), new_st
+end
 
 # Old decode_step (kept for reference / benchmarking)
 function decode_step_old(l::DecoderLayer, inputs::Tuple, ps, st, t)
@@ -186,8 +232,7 @@ function decode_step_old(l::DecoderLayer, inputs::Tuple, ps, st, t)
 end
 
 # Optimized decode_step — GPU-friendly, no loops
-function decode_step(l::DecoderLayer, node, edge, seq, neighbor_idxs, node_mask, causal_mask, enc_node, ps, st, t)
-    T = eltype(node)
+function decode_step(l::DecoderLayer, node::AbstractArray{T}, edge, seq, neighbor_idxs, node_mask, causal_mask, enc_node, ps, st, t) where T
     C, N, B = size(node)
     K = size(neighbor_idxs, 1)
     Ce = size(edge, 1)
@@ -199,11 +244,6 @@ function decode_step(l::DecoderLayer, node, edge, seq, neighbor_idxs, node_mask,
     node_flat = reshape(node, C, N * B)
     node_t = node_flat[:, t_global]
 
-    # Gather full neighbor features, then index at t[b] per batch
-    h_S_nb_full = gather_neighbors(seq, neighbor_idxs)
-    h_V_nb_full = gather_neighbors(node, neighbor_idxs)
-    h_V_enc_nb_full = gather_neighbors(enc_node, neighbor_idxs)
-
     # Linear index into (K, N, B) flattened: for (k, t[b], b)
     # col-major: k + (n-1)*K + (b-1)*K*N
     k_range = reshape(1:K, K, 1)
@@ -211,9 +251,14 @@ function decode_step(l::DecoderLayer, node, edge, seq, neighbor_idxs, node_mask,
     b_off = reshape(0:(B-1), 1, B)
     idx_knb = k_range .+ (t_r .- 1) .* K .+ b_off .* K * N  # (K, B)
 
-    h_S_nb = reshape(h_S_nb_full, C, K * N * B)[:, idx_knb]
-    h_V_nb = reshape(h_V_nb_full, C, K * N * B)[:, idx_knb]
-    h_V_enc_nb = reshape(h_V_enc_nb_full, C, K * N * B)[:, idx_knb]
+    # Gather neighbor features ONLY at the queried positions t[b]. Gathering the full
+    # (C, K, N, B) tensor each step and slicing one column is O(N) wasted work per step
+    # (O(N^2) over a full sampling pass); index the K neighbors of position t directly.
+    E_t = reshape(neighbor_idxs, K * N * B)[idx_knb]        # (K, B) neighbor node indices
+    G = E_t .+ reshape(0:N:(B - 1) * N, 1, B)               # (K, B) global (N,B) column index
+    h_S_nb = reshape(seq, C, N * B)[:, G]
+    h_V_nb = node_flat[:, G]
+    h_V_enc_nb = reshape(enc_node, C, N * B)[:, G]
 
     # Edge at t[b]: (Ce, K, B)
     edge_t = reshape(edge, Ce, K * N * B)[:, idx_knb]
@@ -244,48 +289,13 @@ function decode_step(l::DecoderLayer, node, edge, seq, neighbor_idxs, node_mask,
     node2_t_3d, st_n2 = l.norm2(reshape(node1_t .+ dh2_t, C, 1, B), ps.norm2, st.norm2)
     node2_t = dropdims(node2_t_3d, dims=2)
 
-    # Apply node_mask for t
-    if node_mask !== nothing
-        neginf = -floatmax(T)
-        mv = reshape(node_mask, 1, N * B)[:, t_global]
-        @. node2_t = ifelse(mv, node2_t, neginf)
-    end
+    # Zero out padded positions at t (matches the PyTorch reference `h_V = mask_V * h_V`).
+    mask_t = node_mask === nothing ? nothing : reshape(node_mask, N * B)[t_global]
+    _apply_node_mask!(node2_t, mask_t)
 
     # Scatter-update: node[:, t[b], b] = node2_t[:, b]
     node_flat[:, t_global] .= node2_t
 
     new_st = (message_mlp = st_m, ff_mlp = st_f, norm1 = st_n1, norm2 = st_n2, scale = st.scale)
     return (; node, edge, seq, neighbor_idxs, node_mask, causal_mask, enc_node), new_st
-end
-
-# NamedTuple wrapper for decode_step
-function decode_step(l::DecoderLayer, inputs::NamedTuple, ps, st, t)
-    decode_step(
-        l,
-        inputs.node,
-        inputs.edge,
-        inputs.seq,
-        inputs.neighbor_idxs,
-        get(inputs, :node_mask, nothing),
-        get(inputs, :causal_mask, nothing),
-        get(inputs, :enc_node, inputs.node),
-        ps, st, t
-    )
-end
-
-# Chain support for decode_step — NamedTuple input/output
-function decode_step(l::Lux.Chain, inputs::NamedTuple, ps, st, t)
-    current_inputs = inputs
-    new_st = []
-
-    for layer_name in keys(ps)
-        layer = l.layers[layer_name]
-        layer_ps = ps[layer_name]
-        layer_st = st[layer_name]
-
-        current_inputs, lst = decode_step(layer, current_inputs, layer_ps, layer_st, t)
-        push!(new_st, layer_name => lst)
-    end
-
-    return current_inputs, NamedTuple(new_st)
 end

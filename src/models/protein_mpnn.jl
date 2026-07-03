@@ -15,7 +15,14 @@ function ProteinMPNNInput(X, mask, residue_idx, chain_idx, sequence=nothing;
     return ProteinMPNNInput(X, mask, residue_idx, chain_idx, sequence, order)
 end
 
-struct ProteinMPNN{W, E, WE, EN, DE, O} <: Lux.AbstractLuxContainerLayer{(:W_s, :edge_projection, :W_e, :encoder, :decoder, :W_out)}
+# Move an entire input to another backend in one call: `gpu_device()(input)` or
+# `Adapt.adapt(backend, input)`. Each field is adapted, so all downstream code sees device arrays.
+Adapt.@adapt_structure ProteinMPNNInput
+
+# `ca_only` (a `StaticBool`, `True`/`False`) selects the edge-feature pipeline — a property of the
+# checkpoint, not a runtime input. It is dispatched on (not branched), so the forward stays
+# branch-free while the choice is a plain, inspectable struct field.
+struct ProteinMPNN{W, E, WE, EN, DE, O, CA<:StaticBool} <: Lux.AbstractLuxContainerLayer{(:W_s, :edge_projection, :W_e, :encoder, :decoder, :W_out)}
     W_s::W # Embedding for S
     edge_projection::E
     W_e::WE # Final edge projection
@@ -23,36 +30,50 @@ struct ProteinMPNN{W, E, WE, EN, DE, O} <: Lux.AbstractLuxContainerLayer{(:W_s, 
     decoder::DE
     W_out::O
     k_neighbors::Int
+    ca_only::CA
 end
 
-function ProteinMPNN(node_dims::Int, edge_dims::Int; 
-                     num_encoder_layers::Int=3, 
+function ProteinMPNN(node_dims::Int, edge_dims::Int;
+                     num_encoder_layers::Int=3,
                      num_decoder_layers::Int=3,
-                     k_neighbors::Int=30)
-    
+                     k_neighbors::Int=30,
+                     ca_only::Bool=false)
+
     # Token embedding for amino acids (21 classes)
     W_s = Lux.Dense(21 => node_dims, use_bias=false)
-    
-    # Edge projection: Positional (66 dims) + RBF (16*25 dims)
-    # Reference uses 16 RBFs and 25 atom pairs
-    edge_proj = EdgeProjection(66, 16 * 25, edge_dims; hidden_dim=16)
-    
+
+    # Edge projection input (besides the shared positional 66→16): the backbone model uses 25
+    # atom-pair RBFs (16*25=400); the Cα-only model uses 9 Cα-pair RBFs + 7 orientation dims (151).
+    rbf_dims = ca_only ? (16 * 9 + 7) : (16 * 25)
+    edge_proj = EdgeProjection(66, rbf_dims, edge_dims; hidden_dim=16)
+
     # Final edge projection after norm
     W_e = Lux.Dense(edge_dims => edge_dims)
-    
+
     # Encoder
     enc_layers = [EncoderLayer(node_dims, edge_dims) for _ in 1:num_encoder_layers]
     encoder = Lux.Chain(enc_layers...)
-    
+
     # Decoder
     dec_layers = [DecoderLayer(node_dims, edge_dims) for _ in 1:num_decoder_layers]
     decoder = Lux.Chain(dec_layers...)
-    
+
     # Output projection
     W_out = Lux.Dense(node_dims => 21)
-    
-    return ProteinMPNN(W_s, edge_proj, W_e, encoder, decoder, W_out, k_neighbors)
+
+    return ProteinMPNN(W_s, edge_proj, W_e, encoder, decoder, W_out, k_neighbors, static(ca_only))
 end
+
+# Edge-feature inputs to `EdgeProjection`: shared positional features + a mode-specific RBF block.
+# Dispatched on the `ca_only` StaticBool so the forward carries no `ca_only` branch.
+_rbf_block(::False, input, E_idx) =
+    coordinate_rbf_features(backbone_atoms_with_cb(input.X), E_idx; D_count=16)   # backbone: 25-pair RBF
+_rbf_block(::True, input, E_idx) =
+    ca_coordinate_features(input.X[:, 2, :, :], E_idx)   # Cα-only: atom index 2 of (N, Cα, C, O)
+
+_edge_inputs(l::ProteinMPNN, input, E_idx) = (;
+    pos = get_positional_features(input.residue_idx, input.chain_idx, E_idx),
+    rbf = _rbf_block(l.ca_only, input, E_idx))
 
 function Lux.initialstates(rng::Random.AbstractRNG, l::ProteinMPNN)
     return (
@@ -62,77 +83,44 @@ function Lux.initialstates(rng::Random.AbstractRNG, l::ProteinMPNN)
         encoder = Lux.initialstates(rng, l.encoder),
         decoder = Lux.initialstates(rng, l.decoder),
         W_out = Lux.initialstates(rng, l.W_out),
-        epsilon = nothing # Placeholder for noise buffer
+        # Input-derived buffers, populated by `update_state` (or auto-filled on first call):
+        E_idx = nothing,       # k-NN neighbour indices (K, N, B)
+        order_rank = nothing,  # decoding-order rank per node (N, B)
+        epsilon = nothing,     # Gumbel noise for sampling (21, N, B)
     )
 end
 
+# Scoring forward pass. Input-derived buffers (k-NN indices, decoding ranks) come from the
+# completed state; `_ensure_state` fills them on first use. Sampling lives in `sample`.
 function (l::ProteinMPNN)(input::ProteinMPNNInput, ps, st)
-    # 1. Feature Extraction
-    # Coordinates: (3, 4, N, B) -> atoms: (N, CA, C, O, CB)
-    atoms = backbone_atoms_with_cb(input.X)
-    
-    # E_idx: (K, N, B) - Nearest neighbors based on CA distances
-    E_idx = get_knn_indices(atoms.CA, input.mask, l.k_neighbors)
-    
-    # 2. RBF features for all 25 atom pairs
-    # rbf_full: (16*25, K, N, B)
-    rbf_full = coordinate_rbf_features(atoms, E_idx; D_count=16)
-    
-    # 3. Positional features
-    # pos_onehot: (66, K, N, B)
-    pos_onehot = get_positional_features(input.residue_idx, input.chain_idx, E_idx)
-    
-    # 4. Edge Projection
-    h_E0, st_edge = l.edge_projection((; pos=pos_onehot, rbf=rbf_full), ps.edge_projection, st.edge_projection)
+    st = _ensure_state(l, st, input)
+    E_idx = st.E_idx
+
+    # Features → edge embedding (feature pipeline dispatched on the model's `ca_only` StaticBool).
+    h_E0, st_edge = l.edge_projection(_edge_inputs(l, input, E_idx), ps.edge_projection, st.edge_projection)
     h_E0, st_we = l.W_e(h_E0, ps.W_e, st.W_e)
-    
-    # 5. Encoder
+
+    # Encoder
     mask_attend = get_mask_attend(input.mask, E_idx)
     C_node = size(ps.W_s.weight, 1)
-    h_V0 = zeros(eltype(h_E0), C_node, size(h_E0, 3), size(h_E0, 4))
-    
+    h_V0 = _zeros_like(h_E0, eltype(h_E0), C_node, size(h_E0, 3), size(h_E0, 4))
     (h_V_enc, h_E_enc, _, _, _), st_enc = l.encoder(
         (; node=h_V0, edge=h_E0, neighbor_idxs=E_idx, node_mask=input.mask, attn_mask=mask_attend),
         ps.encoder, st.encoder
     )
-    
-    # 6. Decoder (Scoring or Sampling)
-    if input.sequence !== nothing
-        # Score mode (Sequence is provided)
-        # Direct embedding lookup — avoids OneHotArray × Float32 slow matmul
-        h_S = ps.W_s.weight[:, vec(input.sequence)]
-        h_S = reshape(h_S, size(ps.W_s.weight, 1), size(input.sequence)...)
-        st_s = st.W_s
-        
-        # Causal mask for autoregressive decoding
-        decoding_order = input.decoding_order
-        N_nodes, B_batch = size(input.mask)
-        
-        # Vectorized inverse perm to map center and neighbor nodes to visiting sequence ranks
-        order_rank = zeros(Int, N_nodes, B_batch)
-        for b in 1:B_batch
-            order_rank[decoding_order[:, b], b] .= 1:N_nodes
-        end
-        neighbor_rank = dropdims(gather_neighbors(reshape(order_rank, 1, N_nodes, B_batch), E_idx), dims=1)
-        
-        # Neighbor is visible (mask_bw = 1) if its sequence rank is strictly less than center rank
-        mask_bw = neighbor_rank .< reshape(order_rank, 1, N_nodes, B_batch)
-        # Saturate by mask attention to nullify padded coordinates
-        mask_bw = mask_bw .& mask_attend
-        
-        # h_V for decoder starts as h_V_enc, and static h_V_enc is passed at the end to preserve initial node features for gating
-        (h_V_dec, _, _, _, _, _, _), st_dec = l.decoder(
-            (; node=h_V_enc, edge=h_E_enc, seq=h_S, neighbor_idxs=E_idx, node_mask=input.mask, causal_mask=mask_bw, enc_node=h_V_enc),
-            ps.decoder, st.decoder
-        )
-        
-        logits, st_out = l.W_out(h_V_dec, ps.W_out, st.W_out)
-        
-        return logits, (edge_projection=st_edge, W_e=st_we, encoder=st_enc, W_s=st_s, decoder=st_dec, W_out=st_out)
-    else
-        # Sample mode (Placeholder - implementation in inference.jl)
-        return nothing, st
-    end
+
+    # Decoder (parallel, causal): sequence embeddings + static causal mask from decoding ranks.
+    h_S = _seq_embedding(ps.W_s.weight, input.sequence)
+    mask_bw = _causal_mask(st.order_rank, E_idx, mask_attend)
+    (h_V_dec, _, _, _, _, _, _), st_dec = l.decoder(
+        (; node=h_V_enc, edge=h_E_enc, seq=h_S, neighbor_idxs=E_idx, node_mask=input.mask, causal_mask=mask_bw, enc_node=h_V_enc),
+        ps.decoder, st.decoder
+    )
+
+    logits, st_out = l.W_out(h_V_dec, ps.W_out, st.W_out)
+
+    new_st = merge(st, (edge_projection=st_edge, W_e=st_we, encoder=st_enc, W_s=st.W_s, decoder=st_dec, W_out=st_out))
+    return logits, new_st
 end
 
 # --- Internal Utility Functions ---

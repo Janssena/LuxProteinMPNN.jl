@@ -1,7 +1,9 @@
-const DEFAULT_HF_REPO_ID = "MurrellLab/ProteinMPNN.jl"
-const DEFAULT_HF_REVISION = "main"
+# Name of the lazy Julia Artifact (see Artifacts.toml) bundling every checkpoint.
+# The bundle is only downloaded the first time `artifact"proteinmpnn_weights"` is
+# accessed, then cached in the Julia depot. No Python / HuggingFace at runtime.
+const WEIGHTS_ARTIFACT = "proteinmpnn_weights"
 
-# Symbolic weight registry linking to HF Hub relative paths
+# Symbolic weight registry -> path of the checkpoint *inside* the artifact bundle.
 const CHECKPOINT_REGISTRY = Dict{Symbol, String}(
     # Vanilla model weights
     :vanilla_48_002 => "vanilla_model_weights/v_48_002.safetensors",
@@ -16,30 +18,29 @@ const CHECKPOINT_REGISTRY = Dict{Symbol, String}(
     :soluble_48_030 => "soluble_model_weights/v_48_030.safetensors",
     
     # CA-only model weights
+    # NOTE: upstream ships CA weights only up to v_48_020 (no v_48_030).
     :ca_48_002 => "ca_model_weights/v_48_002.safetensors",
     :ca_48_010 => "ca_model_weights/v_48_010.safetensors",
     :ca_48_020 => "ca_model_weights/v_48_020.safetensors",
-    :ca_48_030 => "ca_model_weights/v_48_030.safetensors",
 )
 
 """
-    download_checkpoint(preset::Symbol; repo_id=DEFAULT_HF_REPO_ID, revision=DEFAULT_HF_REVISION)
+    download_checkpoint(preset::Symbol)
 
-Download the pre-trained checkpoint from HuggingFaceHub lazily, leveraging standard local caches.
-Returns the fully qualified local filesystem path.
+Resolve the local filesystem path to a pre-trained checkpoint's `.safetensors`.
+
+The weights are shipped as a single lazy Julia Artifact. The first call downloads and
+caches the bundle in the Julia depot (subsequent calls are offline); the returned path
+points at the requested checkpoint inside that cached bundle.
 """
-function download_checkpoint(preset::Symbol; repo_id=DEFAULT_HF_REPO_ID, revision=DEFAULT_HF_REVISION)
+function download_checkpoint(preset::Symbol)
     haskey(CHECKPOINT_REGISTRY, preset) || throw(ArgumentError("Unknown preset: $preset. Choose from $(keys(CHECKPOINT_REGISTRY))"))
-    
-    filename = CHECKPOINT_REGISTRY[preset]
-    
-    # Invoke the native Hugging Face caching downloader
-    local_path = HuggingFaceApi.hf_hub_download(
-        repo_id,
-        filename;
-        revision = revision,
-        cache = true
-    )
+
+    # `@artifact_str` triggers the lazy download on first access (needs LazyArtifacts loaded).
+    bundle_dir = @artifact_str(WEIGHTS_ARTIFACT)
+    local_path = joinpath(bundle_dir, CHECKPOINT_REGISTRY[preset])
+
+    isfile(local_path) || throw(ErrorException("Checkpoint file not found in artifact bundle: $local_path"))
     return local_path
 end
 
@@ -197,30 +198,66 @@ function load_pretrained_weights(model::ProteinMPNN, ps, filepath::AbstractStrin
     )
 end
 
-"""
-    ProteinMPNN(preset::Symbol; node_dims=128, edge_dims=128, rng=Random.default_rng())
+# Architecture spec fully determined by a checkpoint preset. The official ProteinMPNN
+# releases all share hidden size 128 and 3+3 layers; the preset name encodes the model
+# family and the neighbour count (`v_<k>_<noise>`, e.g. vanilla_48_020 -> k=48).
+struct PresetConfig
+    ca_only::Bool
+    node_dims::Int
+    edge_dims::Int
+    num_encoder_layers::Int
+    num_decoder_layers::Int
+    k_neighbors::Int
+end
 
-High-level factory constructor. Lazily fetches canonical pre-trained weights for the given `preset`, 
-initializes state, and returns a functional `(model, ps, st)` tuple ready for inference.
 """
-function ProteinMPNN(preset::Symbol; node_dims=128, edge_dims=128, rng=Random.default_rng())
-    haskey(CHECKPOINT_REGISTRY, preset) || throw(ArgumentError("Unknown preset: $preset. Available: $(keys(CHECKPOINT_REGISTRY))"))
-    
-    # Extract k_neighbors from preset string format, e.g. :vanilla_48_020 -> 48
-    name_str = string(preset)
-    m = match(r"_(\d+)_", name_str)
-    k_neighbors = m !== nothing ? parse(Int, m.captures[1]) : 48
-    
-    # 1. Instantiate architecture
-    model = ProteinMPNN(node_dims, edge_dims; k_neighbors=k_neighbors)
-    
-    # 2. Dry-run setup to construct shape containers
+    preset_config(preset::Symbol) -> PresetConfig
+
+Resolve the model architecture implied by a checkpoint `preset`. The architecture is a
+property of the weights, not a user choice, so it is derived here rather than accepted as
+keyword arguments.
+"""
+function preset_config(preset::Symbol)
+    haskey(CHECKPOINT_REGISTRY, preset) || throw(ArgumentError("Unknown preset: $preset. Available: $(sort(collect(keys(CHECKPOINT_REGISTRY))))"))
+
+    parts = split(string(preset), "_")   # e.g. ["vanilla", "48", "020"]
+    family = parts[1]
+    k_neighbors = length(parts) >= 2 ? parse(Int, parts[2]) : 48
+
+    return PresetConfig(
+        family == "ca",   # ca_only flag
+        128, 128,         # node_dims, edge_dims (fixed across official releases)
+        3, 3,             # encoder / decoder layers
+        k_neighbors,
+    )
+end
+
+"""
+    ProteinMPNN(preset::Symbol; rng=Random.default_rng())
+
+High-level factory constructor. The architecture is fully determined by `preset` (see
+[`preset_config`](@ref)); it is not user-configurable. Lazily fetches the canonical
+pre-trained weights, initializes state, and returns a functional `(model, ps, st)` tuple
+ready for inference.
+"""
+function ProteinMPNN(preset::Symbol; rng=Random.default_rng())
+    cfg = preset_config(preset)
+
+    # 1. Instantiate the architecture implied by the preset. CA-only checkpoints use a distinct
+    #    Cα-only feature pipeline (9 Cα-pair RBFs + coarse orientation → 167-dim edge input).
+    model = ProteinMPNN(cfg.node_dims, cfg.edge_dims;
+                        num_encoder_layers=cfg.num_encoder_layers,
+                        num_decoder_layers=cfg.num_decoder_layers,
+                        k_neighbors=cfg.k_neighbors,
+                        ca_only=cfg.ca_only)
+
+    # 2. Dry-run setup to construct shape containers.
     ps, st = Lux.setup(rng, model)
-    
-    # 3. Lazily resolve path and map parameters
+
+    # 3. Lazily resolve path and map parameters.
     path = download_checkpoint(preset)
     ps_weighted = load_pretrained_weights(model, ps, path)
-    
+
     return model, ps_weighted, st
 end
 

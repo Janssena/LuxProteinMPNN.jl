@@ -38,11 +38,15 @@ end
 RBF encoding with user-defined centers and bandwidth.
 """
 function rbf_encode(D::AbstractArray{T}, D_min::T, D_max::T, D_count::Integer) where T
-    mu = collect(range(D_min, D_max, D_count))
+    # Centres `mu = range(D_min, D_max, D_count)` are computed inline from an *integer* index
+    # inside the fused broadcast. A materialised host `Vector` (or a `LinRange`, whose getindex
+    # uses Float64) fails to compile in a GPU kernel; an integer `UnitRange` and Float32 scalars
+    # do, so the whole encoding runs on-device.
     sigma = (D_max - D_min) / D_count
+    mu_step = (D_max - D_min) / (D_count - 1)          # spacing of range(D_min, D_max, D_count)
     D_r = reshape(D, 1, size(D)...)
-    mu_r = reshape(mu, D_count, 1, 1, 1)
-    return @. exp(-abs2((D_r - mu_r) / sigma))
+    m_idx = reshape(0:(D_count - 1), D_count, 1, 1, 1)  # integer range → GPU-safe
+    return @. exp(-abs2((D_r - (D_min + mu_step * m_idx)) / sigma))
 end
 
 """
@@ -90,8 +94,11 @@ function backbone_atoms_with_cb(X::AbstractArray{T, 4}) where T
     c = C .- CA
     
     cross_bc = rowwise_cross(b, c)
-    
-    CB = @. (T(CB_A) * cross_bc) + (T(CB_B) * b) - (T(CB_C) * c) + CA
+
+    # Cβ reconstruction: Cb = CB_A·(b×c) + CB_B·b + CB_C·c + CA, matching the reference
+    # (dauparas ProteinMPNN) literals exactly. CB_C already carries the negative sign, so all
+    # three terms are added.
+    CB = @. (T(CB_A) * cross_bc) + (T(CB_B) * b) + (T(CB_C) * c) + CA
     
     return (N=N, CA=CA, C=C, O=O, CB=CB)
 end
@@ -132,8 +139,40 @@ function coordinate_rbf_features(atoms::NamedTuple, E_idx::AbstractArray{<:Integ
     
     # 5. RBF Encode and Reshape: (D_count, 25, K, N, B) -> (D_count * 25, K, N, B)
     rbf_out = rbf_encode(dist, eltype(dist)(2.0), eltype(dist)(22.0), D_count)
-    
+
     return reshape(rbf_out, D_count * 25, K, N, B)
+end
+
+# CPU fused loop: computes every atom-pair distance and its `D_count` RBF encodings in a single
+# pass, avoiding the large (3, 25, K, N, B) difference / distance temporaries the generic method
+# materialises. The generic method above stays the GPU path (works on any array backend).
+function coordinate_rbf_features(atoms::NamedTuple, E_idx::Array{<:Integer, 3}; D_count::Int=16)
+    K, N, B = size(E_idx)
+    npair = length(RBF_EDGE_PAIRS)
+    atomvecs = (atoms.N, atoms.CA, atoms.C, atoms.O, atoms.CB)
+    T = eltype(atoms.CA)
+    mu = collect(T, range(T(2), T(22), D_count))
+    inv_sigma = T(D_count) / (T(22) - T(2))   # 1/sigma, with sigma = (D_max - D_min)/D_count
+    eps6 = T(1e-6)
+    out = Array{T}(undef, D_count * npair, K, N, B)
+    @inbounds for b in 1:B, n in 1:N, k in 1:K
+        nbr = E_idx[k, n, b]
+        for p in 1:npair
+            i, j = RBF_EDGE_PAIRS[p]
+            ai = atomvecs[i]
+            aj = atomvecs[j]
+            dx = ai[1, n, b] - aj[1, nbr, b]
+            dy = ai[2, n, b] - aj[2, nbr, b]
+            dz = ai[3, n, b] - aj[3, nbr, b]
+            d = sqrt(dx * dx + dy * dy + dz * dz + eps6)
+            base = (p - 1) * D_count
+            for m in 1:D_count
+                z = (d - mu[m]) * inv_sigma
+                out[base + m, k, n, b] = exp(-z * z)
+            end
+        end
+    end
+    return out
 end
 
 
@@ -161,11 +200,11 @@ Output dimensions: (66, K, N, B)
 function positional_onehot(pos_buckets::AbstractArray{<:Integer, 3}, ::Type{T}=Float32; max_relative_feature::Integer = 32) where T
     classes = 2 * Int(max_relative_feature) + 2
     K, N, B = size(pos_buckets)
-    out = zeros(T, classes, K, N, B)
-    @inbounds for b in 1:B, n in 1:N, k in 1:K
-        out[pos_buckets[k, n, b] + 1, k, n, b] = one(T)
-    end
-    return out
+    # Vectorised one-hot: row `bucket+1` is set. Written as a broadcast comparison (no scalar
+    # indexing) so it runs on any backend. `class_ids` are 0-based to match the bucket values.
+    class_ids = reshape(0:(classes - 1), classes, 1, 1, 1)
+    labels = reshape(pos_buckets, 1, K, N, B)
+    return T.(class_ids .== labels)
 end
 
 """

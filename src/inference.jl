@@ -1,297 +1,288 @@
+# ==============================================================================
+# State completion
+# ==============================================================================
+
+"""
+    update_state(model::ProteinMPNN, st, input::ProteinMPNNInput; rng=Random.default_rng())
+
+Return a copy of `st` with all input-derived buffers populated, so the scoring/sampling forward
+passes are branch-free and stay on the input's backend:
+
+  * `E_idx`      — k-NN neighbour indices (the host `sortperm` round-trip happens here, once);
+  * `order_rank` — decoding-order rank of each node (host scatter → device, once);
+  * `epsilon`    — Gumbel noise used by `sample`.
+
+Call this once before `score`/`sample` for full control over the (device-resident) buffers and
+the sampling randomness. If you don't, those functions auto-complete a missing state on the first
+call and return the completed `st` — reuse it to keep results reproducible.
+"""
+function update_state(model::ProteinMPNN, st, input::ProteinMPNNInput; rng=Random.default_rng())
+    N, B = size(input.mask)
+    E_idx = get_knn_indices(backbone_atoms_with_cb(input.X).CA, input.mask, model.k_neighbors)
+    order_rank = _order_rank(input.decoding_order, E_idx)
+    epsilon = _gumbel_noise(input.X, 21, N, B; rng)
+    return merge(st, (; E_idx, order_rank, epsilon))
+end
+
+# Auto-complete a state only if it is missing the input-derived buffers (dispatch, no branch in
+# the hot path). `get(st, :E_idx, nothing)` is `nothing` for a fresh state, an array once filled.
+_ensure_state(model, st, input; kw...) = _ensure_state(model, st, input, get(st, :E_idx, nothing); kw...)
+_ensure_state(model, st, input, ::Nothing; kw...) = update_state(model, st, input; kw...)
+_ensure_state(model, st, input, ::AbstractArray; kw...) = st
+
+# --- state-building helpers -------------------------------------------------------------------
+
+# Decoding-order rank (inverse permutation): rank[pos, b] = step at which node `pos` is decoded.
+# The scatter is a host index op; build on the CPU, then move onto `ref`'s backend.
+function _order_rank(order, ref)
+    N, B = size(order)
+    order_cpu = Array(order)
+    rank = zeros(Int, N, B)
+    @inbounds for b in 1:B, i in 1:N
+        rank[order_cpu[i, b], b] = i
+    end
+    return _to_device_like(ref, rank)
+end
+
+# Gumbel noise -log(-log(U)), sampled on the host then placed on `ref`'s backend.
+function _gumbel_noise(ref, nclass::Integer, N::Integer, B::Integer; rng=Random.default_rng(), eps=1.0f-10)
+    T = eltype(ref)
+    U = rand(rng, T, nclass, N, B)
+    g = @. -log(-log(U + T(eps)) + T(eps))
+    return _to_device_like(ref, g)
+end
+
+# Static causal mask (K, N, B): neighbour is visible iff its decoding rank precedes the centre's,
+# and it is a real (attended) neighbour. `decode_step` slices column `t` from this each step.
+function _causal_mask(order_rank, E_idx, mask_attend)
+    N, B = size(order_rank)
+    neighbor_rank = dropdims(gather_neighbors(reshape(order_rank, 1, N, B), E_idx), dims=1)
+    return (neighbor_rank .< reshape(order_rank, 1, N, B)) .& mask_attend
+end
+
+# Sequence → embedding lookup (avoids OneHotArray × Float32 matmul); device-safe gather.
+function _seq_embedding(weight, sequence)
+    C = size(weight, 1)
+    N, B = size(sequence)
+    return reshape(weight[:, vec(sequence)], C, N, B)
+end
+
 """
     score(model::ProteinMPNN, ps, st, input::ProteinMPNNInput)
 
-Calculate the log-likelihood (scoring) of a given sequence for a fixed backbone.
-Returns the logits and the cross-entropy loss.
+Log-likelihood (scoring) of a sequence for a fixed backbone. Returns `(logits, st)`, where the
+returned `st` is the completed state (reuse it for repeated scoring of the same backbone).
 """
 function score(model::ProteinMPNN, ps, st, input::ProteinMPNNInput)
-    # Check if S is provided
     isnothing(input.sequence) && throw(ArgumentError("input.sequence must be provided for scoring"))
-    
-    # Run forward pass (model forward already implements scoring logic when S is present)
-    logits, st_new = model(input, ps, st)
-    
-    return logits, st_new
+    return model(input, ps, st)
+end
+
+# --- sampling per-step helpers ----------------------------------------------------------------
+
+# Optional per-position constraints, dispatched on presence so the loop body has no branches.
+_apply_bias(l, ::Nothing, pos, b) = l
+_apply_bias(l, bias::AbstractArray, pos, b) = l .+ view(bias, :, pos, b)
+_apply_omit(l, ::Nothing, pos, b) = l
+_apply_omit(l, omit::AbstractArray, pos, b) = ifelse.(view(omit, :, pos, b), l .- eltype(l)(1e8), l)
+_locked_aa(aa, ::Nothing, sequence, pos, b) = aa
+_locked_aa(aa, ::AbstractArray, ::Nothing, pos, b) = aa
+_locked_aa(aa, chain_mask::AbstractArray, sequence::AbstractArray, pos, b) =
+    chain_mask[pos, b] ? aa : sequence[pos, b]
+
+# Select amino acids for the current decoding step and write them (+ embeddings) back.
+function _select_and_write!(S_indices, h_S, logits_step, epsilon, W_s, t_pos, temperature,
+                            bias_by_res, omit_AA_mask, chain_mask, sequence)
+    for b in eachindex(t_pos)
+        pos = t_pos[b]
+        l = view(logits_step, :, 1, b)
+        l = _apply_bias(l, bias_by_res, pos, b)
+        l = _apply_omit(l, omit_AA_mask, pos, b)
+        # Gumbel-max sampling at temperature T: argmax(logits/T + g), g ~ Gumbel. Scaling the
+        # logits (not the sum with the noise) is what makes T actually control sharpness, matching
+        # the PyTorch reference `softmax(logits/T)` + multinomial.
+        l = l ./ temperature .+ view(epsilon, :, pos, b)
+        aa = _locked_aa(argmax(l), chain_mask, sequence, pos, b)
+        S_indices[pos, b] = aa
+        h_S[:, pos, b] .= view(W_s, :, aa)
+    end
+    return nothing
 end
 
 """
-    sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput; 
-           temperature=0.1, decoding_order=nothing, rng=Random.default_rng(),
+    sample(model, ps, st, input; temperature=0.1, rng=Random.default_rng(),
            omit_AA_mask=nothing, bias_by_res=nothing, chain_mask=nothing)
 
-Perform autoregressive sampling to generate a new sequence for a given backbone.
-Supports optional constraints: omit_AA_mask (21, N, B), bias_by_res (21, N, B), and chain_mask (N, B).
+Autoregressively sample a sequence for a backbone. The decoding order comes from
+`input.decoding_order`; the k-NN graph, decoding ranks and Gumbel noise come from the state
+(via `update_state`, or auto-completed on the first call). Returns `(S_indices, st)`.
+
+Optional constraints: `omit_AA_mask` (21, N, B), `bias_by_res` (21, N, B), and `chain_mask`
+(N, B); when a position is locked by `chain_mask`, its `input.sequence` identity is kept.
 """
-function sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput; 
-                temperature=0.1, decoding_order=nothing, rng=Random.default_rng(),
-                omit_AA_mask=nothing, bias_by_res=nothing, chain_mask=nothing, gumbel_epsilon=1f-10)
-    
-    # 1. Feature Extraction & Encoding (Constant across sampling steps)
-    atoms = backbone_atoms_with_cb(input.X)
-    E_idx = get_knn_indices(atoms.CA, input.mask, model.k_neighbors)
-    rbf_full = coordinate_rbf_features(atoms, E_idx; D_count=16)
-    
+function sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput;
+                temperature=0.1, rng=Random.default_rng(),
+                omit_AA_mask=nothing, bias_by_res=nothing, chain_mask=nothing)
+    st = _ensure_state(model, st, input; rng)
+    E_idx = st.E_idx
     K, N, B = size(E_idx)
-    pos_onehot = get_positional_features(input.residue_idx, input.chain_idx, E_idx)
-    
-    h_E0, st_edge = model.edge_projection((; pos=pos_onehot, rbf=rbf_full), ps.edge_projection, st.edge_projection)
-    
+
+    # Features → edge embedding → encoder (identical prep to `score`, including W_e).
+    h_E0, st_edge = model.edge_projection(_edge_inputs(model, input, E_idx), ps.edge_projection, st.edge_projection)
+    h_E0, st_we = model.W_e(h_E0, ps.W_e, st.W_e)
     mask_attend = mask_attend_from_mask(input.mask, E_idx)
     C_node = size(ps.W_s.weight, 1)
-    h_V0 = zeros(eltype(h_E0), C_node, N, B)
-    
+    h_V0 = _zeros_like(h_E0, eltype(h_E0), C_node, N, B)
     (h_V_enc, h_E_enc, _, _, _), st_enc = model.encoder(
         (; node=h_V0, edge=h_E0, neighbor_idxs=E_idx, node_mask=input.mask, attn_mask=mask_attend),
         ps.encoder, st.encoder
     )
-    
-    # 2. Noise (epsilon)
-    if st.epsilon === nothing || size(st.epsilon) != (21, N, B)
-        # Gumbel noise: -log(-log(U))
-        T = eltype(h_E0)
-        U = rand(rng, T, 21, N, B)
-        eps = @. -log(-log(U + T(gumbel_epsilon)) + T(gumbel_epsilon))
-        st = merge(st, (epsilon = eps,))
-    end
-    
-    # 3. Autoregressive Decoding
-    if decoding_order === nothing
-        decoding_order = stack([Random.shuffle(rng, 1:N) for _ in 1:B], dims=2) # (N, B)
-    end
-    
-    S_indices = zeros(Int, N, B)
-    h_S = zeros(eltype(h_V_enc), C_node, N, B)
-    decoded_mask = falses(N, B)
-    batch_indices = 1:B
-    
-    # Track internal states
-    st_s = st.W_s
-    st_dec = st.decoder
-    st_out = st.W_out
-    
-    # Initial decoder state
-    h_V = h_V_enc
-    h_E = h_E_enc
-    
+
+    # Static causal mask from decoding ranks; `decode_step` slices column t each step (no per-step
+    # neighbour gather of a running decoded-mask, so sampling is O(N) not O(N^2) in the mask).
+    mask_bw = _causal_mask(st.order_rank, E_idx, mask_attend)
+
+    order = Array(input.decoding_order)     # host loop control
+    temp = eltype(h_E0)(temperature)
+    S_indices = zeros(Int, N, B)            # output bookkeeping stays on the host
+    h_S = _zeros_like(h_V_enc, eltype(h_V_enc), C_node, N, B)
+    h_V, h_E = h_V_enc, h_E_enc
+    st_dec, st_out = st.decoder, st.W_out
+
     for i in 1:N
-        # Current positions across batch: (B,)
-        t_pos = decoding_order[i, :]
-        
-        # Update mask_bw: (K, N, B)
-        # mask_bw[k, n, b] = true if neighbor E_idx[k, n, b] is already decoded
-        mask_bw = gather_neighbors(reshape(decoded_mask, 1, N, B), E_idx)
-        mask_bw = dropdims(mask_bw, dims=1) .& mask_attend
-        
-        # Decoder pass (Optimized O(N) step) — pass h_V_enc for encoder V mixing
-        (h_V, _, _, _, _, _, _), st_dec = decode_step(model.decoder,
-            (; node=h_V, edge=h_E, seq=h_S, neighbor_idxs=E_idx, node_mask=input.mask, causal_mask=mask_bw, enc_node=h_V_enc),
-            ps.decoder, st_dec, t_pos
-        )
-        
-        # Compute W_out only for selected position(s) — avoids (21, N, B) allocation
-        C_node = size(h_V, 1)
-        h_V_pos = Array{eltype(h_V)}(undef, C_node, 1, B)
-        @inbounds for b in 1:B
-            pos = t_pos[b]
-            for c in 1:C_node
-                h_V_pos[c, 1, b] = h_V[c, pos, b]
-            end
-        end
-        logits_step, st_out = model.W_out(h_V_pos, ps.W_out, st_out)  # (21, 1, B)
-        
-        for b in 1:B
-            pos = t_pos[b]
-            
-            step_logits = logits_step[:, 1, b]
-            
-            if bias_by_res !== nothing
-                step_logits = step_logits .+ bias_by_res[:, pos, b]
-            end
-            
-            if omit_AA_mask !== nothing
-                mask_view = @view omit_AA_mask[:, pos, b]
-                @. step_logits = ifelse(mask_view, step_logits - T(1e8), step_logits)
-            end
-            
-            l = (step_logits .+ st.epsilon[:, pos, b]) ./ temperature
-            
-            aa_idx = argmax(l)
-            
-            if chain_mask !== nothing && input.sequence !== nothing
-                if !chain_mask[pos, b]
-                    aa_idx = input.sequence[pos, b]
-                end
-            end
-            
-            S_indices[pos, b] = aa_idx
-            decoded_mask[pos, b] = true
-            
-            h_s_val = ps.W_s.weight[:, aa_idx]
-            h_S[:, pos, b] .= h_s_val
-        end
+        t_pos = order[i, :]
+        # `t` inside the inputs makes each DecoderLayer run its autoregressive step, so the decoder
+        # Chain runs forward natively (see decoder_layer.jl `_decoder_apply`).
+        dec_out, st_dec = model.decoder(
+            (; node=h_V, edge=h_E, seq=h_S, neighbor_idxs=E_idx, node_mask=input.mask, causal_mask=mask_bw, enc_node=h_V_enc, t=t_pos),
+            ps.decoder, st_dec)
+        h_V = dec_out.node
+
+        t_global = t_pos .+ (0:(B - 1)) .* N
+        h_V_pos = reshape(reshape(h_V, C_node, N * B)[:, t_global], C_node, 1, B)
+        logits_step, st_out = model.W_out(h_V_pos, ps.W_out, st_out)   # (21, 1, B)
+
+        _select_and_write!(S_indices, h_S, logits_step, st.epsilon, ps.W_s.weight, t_pos, temp,
+                           bias_by_res, omit_AA_mask, chain_mask, input.sequence)
     end
-    
-    new_st = merge(st, (edge_projection=st_edge, encoder=st_enc, W_s=st_s, decoder=st_dec, W_out=st_out))
+
+    new_st = merge(st, (edge_projection=st_edge, W_e=st_we, encoder=st_enc, decoder=st_dec, W_out=st_out))
     return S_indices, new_st
 end
 
-"""
-    tied_sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput; 
-                tied_positions::Union{Nothing, Vector{Vector{Int}}}=nothing,
-                temperature=0.1, decoding_order=nothing, rng=Random.default_rng(),
-                omit_AA_mask=nothing, bias_by_res=nothing, chain_mask=nothing)
+# --- tied-sampling helpers --------------------------------------------------------------------
 
-Perform autoregressive sampling with tied positions to enforce identical generated sequences
-across symmetric chains (homooligomer design). Logits from tied positions are pooled and averaged 
-prior to generating a single synchronous selection.
+# Group a decoding order into tied groups: positions in a user tied-group are decoded together,
+# everything else is a singleton. Pure host bookkeeping (runs once).
+function _tied_groups(driver_order, tied_positions)
+    tied = tied_positions === nothing ? Vector{Int}[] : tied_positions
+    groups = Vector{Int}[]
+    seen = Set{Int}()
+    for pos in driver_order
+        pos in seen && continue
+        grp = _find_tied_group(pos, tied)
+        push!(groups, grp)
+        for p in grp
+            push!(seen, p)
+        end
+    end
+    return groups
+end
+function _find_tied_group(pos, tied)
+    idx = findfirst(g -> pos in g, tied)
+    return idx === nothing ? [pos] : tied[idx]
+end
+
+# Group-aware decoding rank: every member of the g-th decoded group gets rank g, so tied members
+# share a rank (invisible to each other) while earlier groups are visible — the tied causal mask.
+function _group_rank(groups, N, B)
+    rank = zeros(Int, N, B)
+    for (g, grp) in enumerate(groups), pos in grp
+        @views rank[pos, :] .= g
+    end
+    return rank
+end
+
+# Accumulate a position's (constrained) logits into the group's pooled average.
+function _accumulate_pooled!(pooled, step_logits, bias_by_res, omit_AA_mask, pos, gsize)
+    for b in axes(pooled, 2)
+        l = view(step_logits, :, 1, b)
+        l = _apply_bias(l, bias_by_res, pos, b)
+        l = _apply_omit(l, omit_AA_mask, pos, b)
+        @views pooled[:, b] .+= l ./ gsize
+    end
+    return nothing
+end
+
+# Pick one amino acid from the pooled logits (driver's noise) and write it to every group member.
+function _select_group!(S_indices, h_S, pooled, epsilon, W_s, group, driver, temperature, chain_mask, sequence)
+    for b in axes(pooled, 2)
+        gl = view(pooled, :, b) ./ temperature .+ view(epsilon, :, driver, b)
+        aa = _locked_aa(argmax(gl), chain_mask, sequence, driver, b)
+        for pos in group
+            S_indices[pos, b] = aa
+            h_S[:, pos, b] .= view(W_s, :, aa)
+        end
+    end
+    return nothing
+end
+
 """
-function tied_sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput; 
-                     tied_positions::Union{Nothing, Vector{Vector{Int}}}=nothing,
-           temperature=0.1, decoding_order=nothing, rng=Random.default_rng(),
-                     omit_AA_mask=nothing, bias_by_res=nothing, chain_mask=nothing, gumbel_epsilon=1f-10)
-    
-    # 1. Feature Extraction & Encoding (Constant across sampling steps)
-    atoms = backbone_atoms_with_cb(input.X)
-    E_idx = get_knn_indices(atoms.CA, input.mask, model.k_neighbors)
-    rbf_full = coordinate_rbf_features(atoms, E_idx; D_count=16)
-    
+    tied_sample(model, ps, st, input; tied_positions=nothing, temperature=0.1,
+                rng=Random.default_rng(), omit_AA_mask=nothing, bias_by_res=nothing, chain_mask=nothing)
+
+Autoregressive sampling with tied positions, enforcing identical residues across symmetric chains
+(homo-oligomer design). Positions in a tied group are decoded together: their logits are pooled and
+averaged, then a single amino acid is chosen and written to every member. Shares the state-complete
+convention and prep (incl. `W_e`) with `sample`. Returns `(S_indices, st)`.
+"""
+function tied_sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput;
+                     tied_positions::Union{Nothing,Vector{Vector{Int}}}=nothing,
+                     temperature=0.1, rng=Random.default_rng(),
+                     omit_AA_mask=nothing, bias_by_res=nothing, chain_mask=nothing)
+    st = _ensure_state(model, st, input; rng)
+    E_idx = st.E_idx
     K, N, B = size(E_idx)
-    pos_onehot = get_positional_features(input.residue_idx, input.chain_idx, E_idx)
-    
-    h_E0, st_edge = model.edge_projection((; pos=pos_onehot, rbf=rbf_full), ps.edge_projection, st.edge_projection)
-    
+
+    # Features → edge embedding → encoder (identical prep to `sample`, including W_e).
+    h_E0, st_edge = model.edge_projection(_edge_inputs(model, input, E_idx), ps.edge_projection, st.edge_projection)
+    h_E0, st_we = model.W_e(h_E0, ps.W_e, st.W_e)
     mask_attend = mask_attend_from_mask(input.mask, E_idx)
     C_node = size(ps.W_s.weight, 1)
-    h_V0 = zeros(eltype(h_E0), C_node, N, B)
-    
+    h_V0 = _zeros_like(h_E0, eltype(h_E0), C_node, N, B)
     (h_V_enc, h_E_enc, _, _, _), st_enc = model.encoder(
         (; node=h_V0, edge=h_E0, neighbor_idxs=E_idx, node_mask=input.mask, attn_mask=mask_attend),
         ps.encoder, st.encoder
     )
-    
-    # 2. Noise & Decoding Order setup
-    if st.epsilon === nothing || size(st.epsilon) != (21, N, B)
-        T = eltype(h_E0)
-        U = rand(rng, T, 21, N, B)
-        eps = -log.(-log.(U .+ T(gumbel_epsilon)) .+ T(gumbel_epsilon))
-        st = merge(st, (epsilon = eps,))
-    end
-    
-    if decoding_order === nothing
-        decoding_order = stack([Random.shuffle(rng, 1:N) for _ in 1:B], dims=2) # (N, B)
-    end
-    
+
+    # Tied groups from the (first batch's) decoding order; a group-aware static causal mask means
+    # tied members can't see each other and decode_step just slices column t per step.
+    groups = _tied_groups(Array(input.decoding_order)[:, 1], tied_positions)
+    mask_bw = _causal_mask(_to_device_like(E_idx, _group_rank(groups, N, B)), E_idx, mask_attend)
+
+    temp = eltype(h_E0)(temperature)
     S_indices = zeros(Int, N, B)
-    h_S = zeros(eltype(h_V_enc), C_node, N, B)
-    decoded_mask = falses(N, B)
-    
-    # 3. Group decoding order according to tied positions
-    active_tied_positions = tied_positions === nothing ? Vector{Int}[] : tied_positions
-    
-    driver_order = decoding_order[:, 1] # Using first batch order as layout driver
-    final_groups = Vector{Int}[]
-    all_seen = Set{Int}()
-    
-    for pos in driver_order
-        if pos in all_seen
-            continue
-        end
-        # Check if position belongs to a user-specified tied group
-        group_found = false
-        for tied_grp in active_tied_positions
-            if pos in tied_grp
-                push!(final_groups, tied_grp)
-                for p in tied_grp
-                    push!(all_seen, p)
-                end
-                group_found = true
-                break
-            end
-        end
-        if !group_found
-            # Untied positions become a singleton group
-            push!(final_groups, [pos])
-            push!(all_seen, pos)
-        end
-    end
-    
-    st_s = st.W_s
-    st_dec = st.decoder
-    st_out = st.W_out
-    
-    h_V = h_V_enc
-    h_E = h_E_enc
-    
-    # 4. Autoregressive loop over groups instead of individual nodes
-    for group in final_groups
-        T = eltype(h_V_enc)
-        pooled_logits = zeros(T, 21, B)
-        
-        # Step 4A: Run decoder and accumulate logits for all positions in group
+    h_S = _zeros_like(h_V_enc, eltype(h_V_enc), C_node, N, B)
+    h_V, h_E = h_V_enc, h_E_enc
+    st_dec, st_out = st.decoder, st.W_out
+
+    for group in groups
+        pooled = _zeros_like(h_V_enc, eltype(h_V_enc), 21, B)
         for pos in group
-            # Create constant position vector across batch: (B,)
             t_pos = fill(pos, B)
-            
-            # Compute mask_bw based on current cumulative decoded_mask
-            mask_bw = gather_neighbors(reshape(decoded_mask, 1, N, B), E_idx)
-            mask_bw = dropdims(mask_bw, dims=1) .& mask_attend
-            
-            # Single step forward — pass h_V_enc for encoder V mixing
-            (h_V, _, _, _, _, _, _), st_dec = decode_step(model.decoder,
-                (; node=h_V, edge=h_E, seq=h_S, neighbor_idxs=E_idx, node_mask=input.mask, causal_mask=mask_bw, enc_node=h_V_enc),
-                ps.decoder, st_dec, t_pos
-            )
-            
-            # Get step logits — only for the selected position
-            C_node = size(h_V, 1)
-            h_V_pos = Array{eltype(h_V)}(undef, C_node, 1, B)
-            @inbounds for b in 1:B
-                for c in 1:C_node
-                    h_V_pos[c, 1, b] = h_V[c, pos, b]
-                end
-            end
-            step_out_logits, st_out = model.W_out(h_V_pos, ps.W_out, st_out)
-            
-            for b in 1:B
-                l_node = step_out_logits[:, 1, b]
-                if bias_by_res !== nothing
-                    l_node = l_node .+ bias_by_res[:, pos, b]
-                end
-                if omit_AA_mask !== nothing
-                    mask_view = @view omit_AA_mask[:, pos, b]
-                    @. l_node = ifelse(mask_view, l_node - T(1e8), l_node)
-                end
-                pooled_logits[:, b] .+= l_node ./ length(group)
-            end
+            dec_out, st_dec = model.decoder(
+                (; node=h_V, edge=h_E, seq=h_S, neighbor_idxs=E_idx, node_mask=input.mask, causal_mask=mask_bw, enc_node=h_V_enc, t=t_pos),
+                ps.decoder, st_dec)
+            h_V = dec_out.node
+            t_global = t_pos .+ (0:(B - 1)) .* N
+            h_V_pos = reshape(reshape(h_V, C_node, N * B)[:, t_global], C_node, 1, B)
+            step_logits, st_out = model.W_out(h_V_pos, ps.W_out, st_out)
+            _accumulate_pooled!(pooled, step_logits, bias_by_res, omit_AA_mask, pos, length(group))
         end
-        
-        # Step 4B: Sample single shared AA from pooled logits
-        driver_pos = group[1]
-        for b in 1:B
-            # Use Gumbel-Max combined with the drivers noise
-            group_l = (pooled_logits[:, b] .+ st.epsilon[:, driver_pos, b]) ./ temperature
-            aa_idx = argmax(group_l)
-            
-            # Wildtype preservation check
-            if chain_mask !== nothing && input.sequence !== nothing
-                if !chain_mask[driver_pos, b]
-                    aa_idx = input.sequence[driver_pos, b]
-                end
-            end
-            
-            # Step 4C: Synchronously scatter selected AA back to all members of the group
-            for pos in group
-                S_indices[pos, b] = aa_idx
-                decoded_mask[pos, b] = true
-                
-                # Synchronize embeddings
-                h_s_val = ps.W_s.weight[:, aa_idx]
-                h_S[:, pos, b] .= h_s_val
-            end
-        end
+        _select_group!(S_indices, h_S, pooled, st.epsilon, ps.W_s.weight, group, group[1], temp, chain_mask, input.sequence)
     end
-    
-    new_st = merge(st, (edge_projection=st_edge, encoder=st_enc, W_s=st_s, decoder=st_dec, W_out=st_out))
+
+    new_st = merge(st, (edge_projection=st_edge, W_e=st_we, encoder=st_enc, decoder=st_dec, W_out=st_out))
     return S_indices, new_st
 end
 
@@ -313,22 +304,19 @@ function Random.rand(rng::Random.AbstractRNG, c::Categorical)
 end
 
 """
-    unconditional_probs(model::ProteinMPNN, ps, st, input::ProteinMPNNInput)
+    unconditional_logits(model::ProteinMPNN, ps, st, input::ProteinMPNNInput)
 
-Compute unconditional log-probabilities P(s_i | Backbone) by setting sequence embeddings to zero
-and evaluating via a single forward pass.
+Unconditional per-position amino-acid **logits** `(21, N, B)` for `P(s_i | Backbone)`, computed by
+zeroing the sequence embeddings and evaluating a single forward pass. Returns `(logits, st)`.
+Use [`unconditional_probs`](@ref) for normalised probabilities.
 """
-function unconditional_probs(model::ProteinMPNN, ps, st, input::ProteinMPNNInput)
+function unconditional_logits(model::ProteinMPNN, ps, st, input::ProteinMPNNInput)
     # 1. Extract & encode backbone
-    atoms = backbone_atoms_with_cb(input.X)
-    E_idx = get_knn_indices(atoms.CA, input.mask, model.k_neighbors)
-    rbf_full = coordinate_rbf_features(atoms, E_idx; D_count=16)
-    
+    E_idx = get_knn_indices(backbone_atoms_with_cb(input.X).CA, input.mask, model.k_neighbors)
     K, N, B = size(E_idx)
-    pos_onehot = get_positional_features(input.residue_idx, input.chain_idx, E_idx)
-    
-    h_E0, st_edge = model.edge_projection((; pos=pos_onehot, rbf=rbf_full), ps.edge_projection, st.edge_projection)
-    
+    h_E0, st_edge = model.edge_projection(_edge_inputs(model, input, E_idx), ps.edge_projection, st.edge_projection)
+    h_E0, st_we = model.W_e(h_E0, ps.W_e, st.W_e)   # final edge projection (matches score/sample forward)
+
     mask_attend = mask_attend_from_mask(input.mask, E_idx)
     C_node = size(ps.W_s.weight, 1)
     h_V0 = zeros(eltype(h_E0), C_node, N, B)
@@ -351,29 +339,26 @@ function unconditional_probs(model::ProteinMPNN, ps, st, input::ProteinMPNNInput
     # 4. Expose logits
     logits, st_out = model.W_out(h_V_dec, ps.W_out, st.W_out)
     
-    new_st = merge(st, (edge_projection=st_edge, encoder=st_enc, decoder=st_dec, W_out=st_out))
+    new_st = merge(st, (edge_projection=st_edge, W_e=st_we, encoder=st_enc, decoder=st_dec, W_out=st_out))
     return logits, new_st
 end
 
 """
-    conditional_probs(model::ProteinMPNN, ps, st, input::ProteinMPNNInput; decoding_order=nothing)
+    conditional_logits(model::ProteinMPNN, ps, st, input::ProteinMPNNInput; decoding_order=nothing)
 
-Compute conditional log-probabilities P(s_i | s_{<i}, Backbone) based on a given decoding order.
-Runs via a single parallelized forward pass using causal masking.
+Conditional per-position amino-acid **logits** `(21, N, B)` for `P(s_i | s_{<i}, Backbone)` along a
+given `decoding_order` (sequential by default), via a single parallel forward pass with causal
+masking. Returns `(logits, st)`. Use [`conditional_probs`](@ref) for normalised probabilities.
 """
-function conditional_probs(model::ProteinMPNN, ps, st, input::ProteinMPNNInput; decoding_order=nothing)
-    input.sequence === nothing && throw(ArgumentError("input.sequence must be provided for conditional probs"))
+function conditional_logits(model::ProteinMPNN, ps, st, input::ProteinMPNNInput; decoding_order=nothing)
+    input.sequence === nothing && throw(ArgumentError("input.sequence must be provided for conditional logits"))
     
     # 1. Extract & encode backbone
-    atoms = backbone_atoms_with_cb(input.X)
-    E_idx = get_knn_indices(atoms.CA, input.mask, model.k_neighbors)
-    rbf_full = coordinate_rbf_features(atoms, E_idx; D_count=16)
-    
+    E_idx = get_knn_indices(backbone_atoms_with_cb(input.X).CA, input.mask, model.k_neighbors)
     K, N, B = size(E_idx)
-    pos_onehot = get_positional_features(input.residue_idx, input.chain_idx, E_idx)
-    
-    h_E0, st_edge = model.edge_projection((; pos=pos_onehot, rbf=rbf_full), ps.edge_projection, st.edge_projection)
-    
+    h_E0, st_edge = model.edge_projection(_edge_inputs(model, input, E_idx), ps.edge_projection, st.edge_projection)
+    h_E0, st_we = model.W_e(h_E0, ps.W_e, st.W_e)   # final edge projection (matches score/sample forward)
+
     mask_attend = mask_attend_from_mask(input.mask, E_idx)
     C_node = size(ps.W_s.weight, 1)
     h_V0 = zeros(eltype(h_E0), C_node, N, B)
@@ -415,7 +400,29 @@ function conditional_probs(model::ProteinMPNN, ps, st, input::ProteinMPNNInput; 
     # 6. Compute logits
     logits, st_out = model.W_out(h_V_dec, ps.W_out, st.W_out)
     
-    new_st = merge(st, (edge_projection=st_edge, encoder=st_enc, W_s=st_s, decoder=st_dec, W_out=st_out))
+    new_st = merge(st, (edge_projection=st_edge, W_e=st_we, encoder=st_enc, W_s=st_s, decoder=st_dec, W_out=st_out))
     return logits, new_st
+end
+
+"""
+    unconditional_probs(model::ProteinMPNN, ps, st, input::ProteinMPNNInput)
+
+Unconditional per-position amino-acid **probabilities** `(21, N, B)` for `P(s_i | Backbone)` — a
+softmax over the amino-acid axis of [`unconditional_logits`](@ref). Returns `(probs, st)`.
+"""
+function unconditional_probs(model::ProteinMPNN, ps, st, input::ProteinMPNNInput)
+    logits, new_st = unconditional_logits(model, ps, st, input)
+    return Lux.softmax(logits; dims=1), new_st
+end
+
+"""
+    conditional_probs(model::ProteinMPNN, ps, st, input::ProteinMPNNInput; decoding_order=nothing)
+
+Conditional per-position amino-acid **probabilities** `(21, N, B)` for `P(s_i | s_{<i}, Backbone)` —
+a softmax over the amino-acid axis of [`conditional_logits`](@ref). Returns `(probs, st)`.
+"""
+function conditional_probs(model::ProteinMPNN, ps, st, input::ProteinMPNNInput; decoding_order=nothing)
+    logits, new_st = conditional_logits(model, ps, st, input; decoding_order)
+    return Lux.softmax(logits; dims=1), new_st
 end
 

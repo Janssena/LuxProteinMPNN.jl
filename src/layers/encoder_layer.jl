@@ -45,15 +45,24 @@ function Lux.initialstates(rng::Random.AbstractRNG, l::EncoderLayer)
 end
 
 """
-    _fused_encoder_message(h_V, h_E, E_idx)
+    _encoder_message(h_V, h_E, E_idx)
 
-Fused construction of encoder message input — single allocation replaces
-`repeat_node_features + gather_neighbors + cat`.
+Construct the encoder message input by concatenating, along the feature dimension,
+`[h_V_center (C); h_E (Ce); h_V_neighbor (C)]` → `(2C + Ce, K, N, B)`.
 
-Output channels: [h_V_center (C), h_E (Ce), h_V_neighbor (C)]
+The generic method is written entirely with array operations (`repeat`, gather via fancy
+indexing, `cat`) so it runs on any backend — CPU or GPU — without scalar indexing. A CPU-only
+method (`Array` inputs) uses a single fused loop to avoid the three temporaries.
 """
-function _fused_encoder_message(h_V::AbstractArray{T, 3}, h_E::AbstractArray{T, 4},
-                                E_idx::AbstractArray{<:Integer, 3}) where T
+function _encoder_message(h_V::AbstractArray{T, 3}, h_E::AbstractArray{T, 4},
+                          E_idx::AbstractArray{<:Integer, 3}) where T
+    h_V_center = repeat_node_features(h_V, size(E_idx, 1))
+    h_V_neighbors = gather_neighbors(h_V, E_idx)
+    return cat(h_V_center, h_E, h_V_neighbors, dims=1)
+end
+
+function _encoder_message(h_V::Array{T, 3}, h_E::Array{T, 4},
+                          E_idx::AbstractArray{<:Integer, 3}) where T
     C, N, B = size(h_V)
     K = size(E_idx, 1)
     Ce = size(h_E, 1)
@@ -114,36 +123,26 @@ function encoder_forward_old(l::EncoderLayer, inputs::Tuple, ps, st)
 end
 
 # Core: positional args, returns NamedTuple
-function (l::EncoderLayer)(node, edge, neighbor_idxs, node_mask, attn_mask, ps, st)
-    T = eltype(node)
-
-    h_V_center = repeat_node_features(node, size(neighbor_idxs, 1))
-    h_V_neighbors = gather_neighbors(node, neighbor_idxs)
-
-    h_EV = cat(h_V_center, edge, h_V_neighbors, dims=1)
+function (l::EncoderLayer)(node::AbstractArray{T}, edge, neighbor_idxs, node_mask, attn_mask, ps, st) where T
+    h_EV = _encoder_message(node, edge, neighbor_idxs)
 
     h_message, st_m = l.message_mlp(h_EV, ps.message_mlp, st.message_mlp)
 
-    if attn_mask !== nothing
-        ma = reshape(attn_mask, 1, size(attn_mask)...)
-        @. h_message = ifelse(ma, h_message, -floatmax(T))
-    end
+    # Zero out messages from masked (padding) neighbors before summing (matches the
+    # PyTorch reference `h_message = mask_attend * h_message`).
+    _apply_message_mask!(h_message, attn_mask)
 
-    dh = dropdims(sum(h_message, dims=2), dims=2) ./ T(st.scale)
+    dh = dropdims(sum(h_message, dims=2), dims=2) ./ T(st.scale) # TODO: the state should already have the correct type...
 
     h_V1, st_n1 = l.norm1(node .+ dh, ps.norm1, st.norm1)
 
     dh2, st_f = l.ff_mlp(h_V1, ps.ff_mlp, st.ff_mlp)
     h_V2, st_n2 = l.norm2(h_V1 .+ dh2, ps.norm2, st.norm2)
 
-    if node_mask !== nothing
-        mv = reshape(node_mask, 1, size(node_mask)...)
-        @. h_V2 = ifelse(mv, h_V2, -floatmax(T))
-    end
+    # Zero out padded node outputs (matches the PyTorch reference `h_V = mask_V * h_V`).
+    _apply_node_mask!(h_V2, node_mask)
 
-    h_V2_center = repeat_node_features(h_V2, size(neighbor_idxs, 1))
-    h_V2_neighbors = gather_neighbors(h_V2, neighbor_idxs)
-    h_EV2 = cat(h_V2_center, edge, h_V2_neighbors, dims=1)
+    h_EV2 = _encoder_message(h_V2, edge, neighbor_idxs)
 
     h_message_e, st_e = l.edge_mlp(h_EV2, ps.edge_mlp, st.edge_mlp)
     h_E2, st_n3 = l.norm3(edge .+ h_message_e, ps.norm3, st.norm3)
