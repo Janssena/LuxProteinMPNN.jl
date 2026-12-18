@@ -97,5 +97,22 @@ end
         scored = ProteinMPNNInput(X, mask, residue_idx, chain_idx, seq; decoding_order=residue_idx)
         expected, _ = score(model, ps, merge(cached, (; order_rank=ranks)), scored)
         @test maximum(abs, cat(steps...; dims=2) - expected) < 1f-5
+
+        @test vec(LuxProteinMPNN._group_rank([[2, 1], [4, 3]], 4, 1; ordered_ties=true)) == [2, 1, 4, 3]
+        @test_throws ArgumentError tied_sample(model, ps, st, input;
+            tied_positions=[[1, 2], [2, 3]], ordered_ties=true)
+
+        # One ordered group sees earlier hidden states but no sequence embeddings.
+        empty!(steps)
+        seq = ones(Int, N, B)
+        input = ProteinMPNNInput(X, mask, residue_idx, chain_idx, seq; decoding_order=residue_idx)
+        _, cached = tied_sample(probe, ps, st, input; tied_positions=[collect(N:-1:1)],
+                                ordered_ties=true, chain_mask=falses(N, B))
+        @test cached.order_rank == residue_idx
+        reverse_order = reverse(residue_idx; dims=1)
+        scored = ProteinMPNNInput(X, mask, residue_idx, chain_idx, seq; decoding_order=reverse_order)
+        no_seq = merge(ps, (; W_s=merge(ps.W_s, (; weight=zero(ps.W_s.weight)))))
+        expected, _ = score(model, no_seq, st, scored)
+        @test maximum(abs, cat(steps...; dims=2) - reverse(expected; dims=2)) < 1f-5
     end
 end
