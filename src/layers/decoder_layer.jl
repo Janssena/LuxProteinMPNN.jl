@@ -1,6 +1,6 @@
 """
-    DecoderLayer(node_dims::Int, edge_dims::Int; hidden_dims::Int=node_dims*4, scale::Real=30)
-    DecoderLayer(dims::Pair{Int,Int}; hidden_dims::Int=first(dims)*4, scale::Real=30)
+    DecoderLayer(node_dims::Int, edge_dims::Int; hidden_dims::Int=node_dims*4, scale::Real=30, gelu=Lux.gelu)
+    DecoderLayer(dims::Pair{Int,Int}; hidden_dims::Int=first(dims)*4, scale::Real=30, gelu=Lux.gelu)
 
 Decoder layer for ProteinMPNN. Performs autoregressive message passing with causal masking.
 
@@ -15,10 +15,10 @@ struct DecoderLayer{M, F, N1<:Lux.LayerNorm, N2<:Lux.LayerNorm, S} <: Lux.Abstra
     scale::S
 end
 
-function DecoderLayer(node_dims::Int, edge_dims::Int; hidden_dims::Int=node_dims*4, scale::Real=30)
+function DecoderLayer(node_dims::Int, edge_dims::Int; hidden_dims::Int=node_dims*4, scale::Real=30, gelu=Lux.gelu)
     # Message MLP input: node_dims(self) + edge_dims + node_dims(S_neighbor) + node_dims(V_neighbor)
-    m_mlp = MessageMLP(node_dims * 3 + edge_dims, node_dims)
-    ff = PositionWiseFF(node_dims, node_dims; hidden_dims=hidden_dims)
+    m_mlp = MessageMLP(node_dims * 3 + edge_dims, node_dims; gelu)
+    ff = PositionWiseFF(node_dims, node_dims; hidden_dims, gelu)
 
     return DecoderLayer(
         m_mlp, ff,
@@ -28,8 +28,8 @@ function DecoderLayer(node_dims::Int, edge_dims::Int; hidden_dims::Int=node_dims
     )
 end
 
-DecoderLayer(dims::Pair{Int,Int}; hidden_dims::Int=first(dims)*4, scale::Real=30) =
-    DecoderLayer(first(dims), last(dims); hidden_dims, scale)
+DecoderLayer(dims::Pair{Int,Int}; hidden_dims::Int=first(dims)*4, scale::Real=30, gelu=Lux.gelu) =
+    DecoderLayer(first(dims), last(dims); hidden_dims, scale, gelu)
 
 function Lux.initialstates(rng::Random.AbstractRNG, l::DecoderLayer)
     return (

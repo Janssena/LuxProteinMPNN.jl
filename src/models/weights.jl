@@ -233,14 +233,17 @@ function preset_config(preset::Symbol)
 end
 
 """
-    ProteinMPNN(preset::Symbol; rng=Random.default_rng())
+    ProteinMPNN(preset::Symbol; rng=Random.default_rng(), gelu=Lux.gelu)
 
-High-level factory constructor. The architecture is fully determined by `preset` (see
-[`preset_config`](@ref)); it is not user-configurable. Lazily fetches the canonical
-pre-trained weights, initializes state, and returns a functional `(model, ps, st)` tuple
+The `preset` selects the model dimensions and weights (see [`preset_config`](@ref)).
+Lazily fetches the pre-trained weights, initializes state, and returns `(model, ps, st)`
 ready for inference.
+
+The hidden layers use Lux's tanh approximation by default. To use the error-function
+GELU, load `NNlib` and `SpecialFunctions` and pass `gelu=NNlib.gelu_erf`. The same
+keyword is available on `ProteinMPNN(node_dims, edge_dims; ...)`.
 """
-function ProteinMPNN(preset::Symbol; rng=Random.default_rng())
+function ProteinMPNN(preset::Symbol; rng=Random.default_rng(), gelu=Lux.gelu)
     cfg = preset_config(preset)
 
     # 1. Instantiate the architecture implied by the preset. CA-only checkpoints use a distinct
@@ -249,7 +252,7 @@ function ProteinMPNN(preset::Symbol; rng=Random.default_rng())
                         num_encoder_layers=cfg.num_encoder_layers,
                         num_decoder_layers=cfg.num_decoder_layers,
                         k_neighbors=cfg.k_neighbors,
-                        ca_only=cfg.ca_only)
+                        ca_only=cfg.ca_only, gelu)
 
     # 2. Dry-run setup to construct shape containers.
     ps, st = Lux.setup(rng, model)

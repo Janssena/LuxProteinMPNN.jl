@@ -37,7 +37,8 @@ function ProteinMPNN(node_dims::Int, edge_dims::Int;
                      num_encoder_layers::Int=3,
                      num_decoder_layers::Int=3,
                      k_neighbors::Int=30,
-                     ca_only::Bool=false)
+                     ca_only::Bool=false,
+                     gelu=Lux.gelu)
 
     # Token embedding for amino acids (21 classes)
     W_s = Lux.Dense(21 => node_dims, use_bias=false)
@@ -51,11 +52,11 @@ function ProteinMPNN(node_dims::Int, edge_dims::Int;
     W_e = Lux.Dense(edge_dims => edge_dims)
 
     # Encoder
-    enc_layers = [EncoderLayer(node_dims, edge_dims) for _ in 1:num_encoder_layers]
+    enc_layers = [EncoderLayer(node_dims, edge_dims; gelu) for _ in 1:num_encoder_layers]
     encoder = Lux.Chain(enc_layers...)
 
     # Decoder
-    dec_layers = [DecoderLayer(node_dims, edge_dims) for _ in 1:num_decoder_layers]
+    dec_layers = [DecoderLayer(node_dims, edge_dims; gelu) for _ in 1:num_decoder_layers]
     decoder = Lux.Chain(dec_layers...)
 
     # Output projection
