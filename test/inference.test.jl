@@ -68,4 +68,34 @@ end
         @test valid_probs(conditional_probs(model, ps, st, cond_in)[1])
         @test valid_probs(unconditional_probs(model, ps, st, uncond_in)[1])
     end
+
+    @testset "Serial decoder matches parallel scoring" begin
+        # Record the logits before sampling, without changing the model's parameters or state.
+        steps = Array{Float32,3}[]
+        function record(x, p, s)
+            y, s = model.W_out(x, p, s)
+            push!(steps, y)
+            return y, s
+        end
+        probe = LuxProteinMPNN.ProteinMPNN(model.W_s, model.edge_projection, model.W_e,
+            model.encoder, model.decoder, record, model.k_neighbors, model.ca_only)
+
+        # Force the known sequence in a different order for each batch element.
+        order = stack([circshift(1:N, b) for b in 1:B])
+        input = ProteinMPNNInput(X, mask, residue_idx, chain_idx, S; decoding_order=order)
+        expected, cached = score(model, ps, st, input)
+        sample(probe, ps, cached, input; chain_mask=falses(N, B))
+        ordered = stack([expected[:, order[:, b], b] for b in 1:B])
+        @test maximum(abs, cat(steps...; dims=2) - ordered) < 1f-5
+
+        # Tied positions share a rank, so neither sees the other during scoring.
+        empty!(steps)
+        input = ProteinMPNNInput(X, mask, residue_idx, chain_idx; decoding_order=residue_idx)
+        seq, cached = tied_sample(probe, ps, st, input; tied_positions=[[1, 2]])
+        ranks = copy(cached.order_rank)
+        ranks[2, :] .= 1
+        scored = ProteinMPNNInput(X, mask, residue_idx, chain_idx, seq; decoding_order=residue_idx)
+        expected, _ = score(model, ps, merge(cached, (; order_rank=ranks)), scored)
+        @test maximum(abs, cat(steps...; dims=2) - expected) < 1f-5
+    end
 end

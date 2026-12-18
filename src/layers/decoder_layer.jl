@@ -182,16 +182,14 @@ end
     ps, st
 )
 
-# Autoregressive single-step forward (sampling). Dispatch is on the input carrying a `:t` field:
-# this fully-keyed NamedTuple method is more specific than the generic one above, so a decoder
-# `Lux.Chain` fed such inputs runs one `decode_step` per layer natively — no bespoke chain walker.
-# `t` is re-emitted so the next layer in the chain also decodes instead of falling through.
-function (l::DecoderLayer)(inputs::NamedTuple{(:node, :edge, :seq, :neighbor_idxs, :node_mask, :causal_mask, :enc_node, :t)}, ps, st)
+# Each layer in the sampling Chain reads the preceding layer's nodes and writes
+# to its own buffer. Pass the remaining destinations to the next layer.
+function (l::DecoderLayer)(inputs::NamedTuple{(:node, :edge, :seq, :neighbor_idxs, :node_mask, :causal_mask, :enc_node, :buffers, :t)}, ps, st)
     out, new_st = decode_step(
         l, inputs.node, inputs.edge, inputs.seq, inputs.neighbor_idxs,
-        inputs.node_mask, inputs.causal_mask, inputs.enc_node, ps, st, inputs.t,
+        inputs.node_mask, inputs.causal_mask, inputs.enc_node, ps, st, inputs.t, first(inputs.buffers),
     )
-    return merge(out, (; t = inputs.t)), new_st
+    return merge(out, (; buffers=Base.tail(inputs.buffers), t=inputs.t)), new_st
 end
 
 # Old decode_step (kept for reference / benchmarking)
@@ -232,7 +230,7 @@ function decode_step_old(l::DecoderLayer, inputs::Tuple, ps, st, t)
 end
 
 # Optimized decode_step — GPU-friendly, no loops
-function decode_step(l::DecoderLayer, node::AbstractArray{T}, edge, seq, neighbor_idxs, node_mask, causal_mask, enc_node, ps, st, t) where T
+function decode_step(l::DecoderLayer, node::AbstractArray{T}, edge, seq, neighbor_idxs, node_mask, causal_mask, enc_node, ps, st, t, dest) where T
     C, N, B = size(node)
     K = size(neighbor_idxs, 1)
     Ce = size(edge, 1)
@@ -293,9 +291,9 @@ function decode_step(l::DecoderLayer, node::AbstractArray{T}, edge, seq, neighbo
     mask_t = node_mask === nothing ? nothing : reshape(node_mask, N * B)[t_global]
     _apply_node_mask!(node2_t, mask_t)
 
-    # Scatter-update: node[:, t[b], b] = node2_t[:, b]
-    node_flat[:, t_global] .= node2_t
+    # Scatter only the current positions, leaving the layer input intact.
+    reshape(dest, C, N * B)[:, t_global] .= node2_t
 
     new_st = (message_mlp = st_m, ff_mlp = st_f, norm1 = st_n1, norm2 = st_n2, scale = st.scale)
-    return (; node, edge, seq, neighbor_idxs, node_mask, causal_mask, enc_node), new_st
+    return (; node=dest, edge, seq, neighbor_idxs, node_mask, causal_mask, enc_node), new_st
 end

@@ -80,6 +80,13 @@ end
 
 # --- sampling per-step helpers ----------------------------------------------------------------
 
+# Each step starts from the encoder nodes. Keep the output of each decoder layer
+# for later neighbours at the same depth, reusing these buffers across positions.
+function _sampling_inputs(decoder, node, edge, seq, neighbor_idxs, node_mask, causal_mask)
+    buffers = ntuple(_ -> zero(node), length(decoder))
+    return (; node, edge, seq, neighbor_idxs, node_mask, causal_mask, enc_node=node, buffers)
+end
+
 # Optional per-position constraints, dispatched on presence so the loop body has no branches.
 _apply_bias(l, ::Nothing, pos, b) = l
 _apply_bias(l, bias::AbstractArray, pos, b) = l .+ view(bias, :, pos, b)
@@ -146,16 +153,12 @@ function sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput;
     temp = eltype(h_E0)(temperature)
     S_indices = zeros(Int, N, B)            # output bookkeeping stays on the host
     h_S = _zeros_like(h_V_enc, eltype(h_V_enc), C_node, N, B)
-    h_V, h_E = h_V_enc, h_E_enc
+    dec_in = _sampling_inputs(model.decoder, h_V_enc, h_E_enc, h_S, E_idx, input.mask, mask_bw)
     st_dec, st_out = st.decoder, st.W_out
 
     for i in 1:N
         t_pos = order[i, :]
-        # `t` inside the inputs makes each DecoderLayer run its autoregressive step, so the decoder
-        # Chain runs forward natively (see decoder_layer.jl `_decoder_apply`).
-        dec_out, st_dec = model.decoder(
-            (; node=h_V, edge=h_E, seq=h_S, neighbor_idxs=E_idx, node_mask=input.mask, causal_mask=mask_bw, enc_node=h_V_enc, t=t_pos),
-            ps.decoder, st_dec)
+        dec_out, st_dec = model.decoder((; dec_in..., t=t_pos), ps.decoder, st_dec)
         h_V = dec_out.node
 
         t_global = t_pos .+ (0:(B - 1)) .* N
@@ -263,16 +266,14 @@ function tied_sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput;
     temp = eltype(h_E0)(temperature)
     S_indices = zeros(Int, N, B)
     h_S = _zeros_like(h_V_enc, eltype(h_V_enc), C_node, N, B)
-    h_V, h_E = h_V_enc, h_E_enc
+    dec_in = _sampling_inputs(model.decoder, h_V_enc, h_E_enc, h_S, E_idx, input.mask, mask_bw)
     st_dec, st_out = st.decoder, st.W_out
 
     for group in groups
         pooled = _zeros_like(h_V_enc, eltype(h_V_enc), 21, B)
         for pos in group
             t_pos = fill(pos, B)
-            dec_out, st_dec = model.decoder(
-                (; node=h_V, edge=h_E, seq=h_S, neighbor_idxs=E_idx, node_mask=input.mask, causal_mask=mask_bw, enc_node=h_V_enc, t=t_pos),
-                ps.decoder, st_dec)
+            dec_out, st_dec = model.decoder((; dec_in..., t=t_pos), ps.decoder, st_dec)
             h_V = dec_out.node
             t_global = t_pos .+ (0:(B - 1)) .* N
             h_V_pos = reshape(reshape(h_V, C_node, N * B)[:, t_global], C_node, 1, B)
