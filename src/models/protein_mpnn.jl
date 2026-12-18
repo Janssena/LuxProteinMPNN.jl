@@ -7,12 +7,29 @@ struct ProteinMPNNInput{T, TX<:AbstractArray{T, 4}, TM<:AbstractArray{Bool, 2}, 
     decoding_order::TO
 end
 
-# Backward-compatible outer constructor
+"""
+    ProteinMPNNInput(X, mask, residue_idx, chain_idx, sequence=nothing;
+                     decoding_order=nothing, chain_mask=nothing, rng=Random.default_rng())
+
+Pass a Boolean `chain_mask` to prioritize fixed positions (`false`) when generating the
+order. As in ProteinMPNN, absolute Gaussian noise is weighted by `0.0001` for fixed or
+masked positions and `1.0001` otherwise. An explicit `decoding_order` takes precedence.
+Pass the mask to [`sample`](@ref) as well to keep the fixed identities from `sequence`.
+"""
 function ProteinMPNNInput(X, mask, residue_idx, chain_idx, sequence=nothing;
-                          decoding_order=nothing, rng=Random.default_rng())
+                          decoding_order=nothing, chain_mask=nothing, rng=Random.default_rng())
     N, B = size(mask)
-    order = isnothing(decoding_order) ? _rand_decoder_order(rng, eltype(X), N, B) : decoding_order
-    return ProteinMPNNInput(X, mask, residue_idx, chain_idx, sequence, order)
+    if isnothing(decoding_order)
+        design = nothing
+        if !isnothing(chain_mask)
+            chain_mask isa AbstractMatrix{Bool} || throw(ArgumentError("chain_mask must be a Boolean matrix"))
+            size(chain_mask) == (N, B) || throw(DimensionMismatch("chain_mask must have size ($N, $B)"))
+            cpu = Lux.cpu_device()  # order is generated on the host
+            design = cpu(mask) .& cpu(chain_mask)
+        end
+        decoding_order = _rand_decoder_order(rng, eltype(X), N, B; design)
+    end
+    return ProteinMPNNInput(X, mask, residue_idx, chain_idx, sequence, decoding_order)
 end
 
 # Move an entire input to another backend in one call: `gpu_device()(input)` or
@@ -126,16 +143,17 @@ end
 # --- Internal Utility Functions ---
 
 """
-    _rand_decoder_order(rng, ::Type{T}, N::Int, B::Int)
+    _rand_decoder_order(rng, ::Type{T}, N::Int, B::Int; design=nothing)
 
-Generate a random autoregressive decoding order by sampling Gaussian noise
-and sorting by absolute value per batch.
+Sort absolute Gaussian noise per batch, optionally weighted by the design mask.
 """
-function _rand_decoder_order(rng::Random.AbstractRNG, ::Type{T}, N::Int, B::Int) where {T}
+function _rand_decoder_order(rng::Random.AbstractRNG, ::Type{T}, N::Int, B::Int; design=nothing) where {T}
     noise = randn(rng, T, N, B)
     order = zeros(Int, N, B)
     for b in 1:B
-        order[:, b] .= sortperm(abs.(noise[:, b]))
+        z = view(noise, :, b)
+        priority = isnothing(design) ? abs.(z) : (view(design, :, b) .+ 1f-4) .* abs.(z)
+        sortperm!(view(order, :, b), priority)
     end
     return order
 end

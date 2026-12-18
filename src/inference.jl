@@ -119,6 +119,8 @@ Autoregressively sample a sequence for a backbone. The decoding order comes from
 
 Optional constraints: `omit_AA_mask` (21, N, B), `bias_by_res` (21, N, B), and `chain_mask`
 (N, B); when a position is locked by `chain_mask`, its `input.sequence` identity is kept.
+To prioritize fixed positions, also pass `chain_mask` when constructing `ProteinMPNNInput`.
+Use a fresh state or call `LuxProteinMPNN.update_state` after changing the decoding order.
 """
 function sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput;
                 temperature=0.1, rng=Random.default_rng(),
@@ -235,6 +237,11 @@ Autoregressive sampling with tied positions, enforcing identical residues across
 (homo-oligomer design). Positions in a tied group are decoded together: their logits are pooled and
 averaged, then a single amino acid is chosen and written to every member. Shares the state-complete
 convention and prep (incl. `W_e`) with `sample`. Returns `(S_indices, st)`.
+
+The first batch element determines group order for the whole batch. To prioritize
+fixed positions, pass `chain_mask` to `ProteinMPNNInput` and use the same fixed positions
+across the batch. Tie only positions with matching locks and fixed identities, since
+the first member determines the group's lock.
 """
 function tied_sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput;
                      tied_positions::Union{Nothing,Vector{Vector{Int}}}=nothing,
