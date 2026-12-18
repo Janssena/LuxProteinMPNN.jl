@@ -16,6 +16,15 @@ end
     atoms = backbone_atoms_with_cb(X)
     E_idx = get_knn_indices(atoms.CA, mask, K)
 
+    @testset "Cα quaternion near a half turn" begin
+        c = nextfloat(-1f0)
+        s = sqrt((1f0 - c) * (1f0 + c))
+        R = Float32[1 0 0; 0 c -s; 0 s c]
+        q = LuxProteinMPNN._quaternion(R, 1f-12)
+        @test q isa NTuple{4,Float32}
+        @test q[4] ≈ sqrt((1f0 + c) / 2f0)
+    end
+
     @testset "backbone_atoms_with_cb vs PyTorch" begin
         atoms_py = py"compute_cb_atoms"(to_py(permutedims(X, (4, 3, 2, 1))))
         for a in ("N", "CA", "C", "O", "CB")

@@ -28,7 +28,9 @@ end
     x = sign(R[3, 2] - R[2, 3]) * m1
     y = sign(R[1, 3] - R[3, 1]) * m2
     z = sign(R[2, 1] - R[1, 2]) * m3
-    w = sqrt(max(0f0, 1f0 + Rxx + Ryy + Rzz)) / 2f0
+    # Near a half turn, 1 + tr(R) nearly cancels. Accumulate in Float64 before rounding.
+    trace_plus_one = oftype(m1, 1.0 + Rxx + Ryy + Rzz)
+    w = sqrt(max(0f0, trace_plus_one)) / 2f0
     return _norm4((x, y, z, w), eps)
 end
 
