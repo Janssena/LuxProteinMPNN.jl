@@ -48,6 +48,32 @@ end
         @test all(s_lock[2, b] == S[2, b] for b in 1:B)
     end
 
+    @testset "Mask-weighted decoding order" begin
+        cm = trues(N, B)
+        cm[2:2:end, 1] .= false
+        cm[1:2:end, 2] .= false
+        valid = copy(mask)
+        valid[4, 2] = false
+        # This seed puts a designable position before some fixed ones in column 1.
+        make(; kw...) = ProteinMPNNInput(X, valid, residue_idx, chain_idx, S; rng=MersenneTwister(1279), kw...)
+        noise = randn(MersenneTwister(1279), Float32, N, B)
+        input = make(chain_mask=cm)
+        cached = update_state(model, st, input)
+        for b in 1:B
+            weights = (cm[:, b] .& valid[:, b]) .+ 1f-4
+            expected = sortperm(weights .* abs.(noise[:, b]))
+            @test input.decoding_order[:, b] == expected
+            @test cached.order_rank[:, b] == invperm(expected)
+        end
+        order = make().decoding_order
+        @test order == stack([sortperm(abs.(col)) for col in eachcol(noise)])
+        @test make(chain_mask=cm, decoding_order=order).decoding_order === order
+        @test_throws ArgumentError make(chain_mask=fill(2, N, B))
+        @test_throws DimensionMismatch make(chain_mask=trues(N, B + 1))
+        seq, _ = sample(model, ps, cached, input; chain_mask=cm)
+        @test seq[.!cm] == S[.!cm]
+    end
+
     @testset "tied_sample: tied positions agree" begin
         ties = [[1, 2, 3], [5, 6, 7]]
         input = ProteinMPNNInput(X, mask, residue_idx, chain_idx, nothing)
