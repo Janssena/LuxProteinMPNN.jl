@@ -7,6 +7,8 @@ if !@isdefined(TEST_SETUP_LOADED)
     end
 end
 
+using SpecialFunctions: erf
+
 @testset "ProteinMPNN model" begin
     C, K, N, B = 128, 8, 10, 3
     sm = synced_models(; C, K)
@@ -77,5 +79,12 @@ end
             cpy(Ca_py, S_py, mask_py, chM, ridx_py, cidx_py, randn_py;
                 use_input_decoding_order=true, decoding_order=order_py).detach().numpy(), (3, 2, 1))
         @test maximum(abs.(lp_jl .- lp_py)) < 2.0f-3
+
+        @test cmodel === LuxProteinMPNN.ProteinMPNN(C, C; k_neighbors=K, ca_only=true, gelu=Lux.gelu)
+        # Use the same weights and state with the reference's error-function GELU.
+        gelu_erf(x) = x * (1 + erf(x / sqrt(2f0))) / 2
+        exact = LuxProteinMPNN.ProteinMPNN(C, C; k_neighbors=K, ca_only=true, gelu=gelu_erf)
+        logits_erf, _ = score(exact, cps, cst, cinput)
+        @test maximum(abs, Lux.logsoftmax(logits_erf; dims=1) - lp_py) < 1f-4
     end
 end

@@ -1,6 +1,6 @@
 """
-    EncoderLayer(node_dims::Int, edge_dims::Int; hidden_dims::Int=node_dims*4, scale::Real=30)
-    EncoderLayer(dims::Pair{Int,Int}; hidden_dims::Int=first(dims)*4, scale::Real=30)
+    EncoderLayer(node_dims::Int, edge_dims::Int; hidden_dims::Int=node_dims*4, scale::Real=30, gelu=Lux.gelu)
+    EncoderLayer(dims::Pair{Int,Int}; hidden_dims::Int=first(dims)*4, scale::Real=30, gelu=Lux.gelu)
 
 Encoder layer for ProteinMPNN. Performs message passing over node and edge features.
 """
@@ -14,11 +14,11 @@ struct EncoderLayer{M1, M2, F, N1<:Lux.LayerNorm, N2<:Lux.LayerNorm, N3<:Lux.Lay
     scale::S
 end
 
-function EncoderLayer(node_dims::Int, edge_dims::Int; hidden_dims::Int=node_dims*4, scale::Real=30)
+function EncoderLayer(node_dims::Int, edge_dims::Int; hidden_dims::Int=node_dims*4, scale::Real=30, gelu=Lux.gelu)
     # Message MLP input: node_dims (center) + edge_dims + node_dims (neighbor)
-    m_mlp = MessageMLP(node_dims * 2 + edge_dims, node_dims)
-    e_mlp = MessageMLP(node_dims * 2 + edge_dims, edge_dims)
-    ff = PositionWiseFF(node_dims, node_dims; hidden_dims=hidden_dims)
+    m_mlp = MessageMLP(node_dims * 2 + edge_dims, node_dims; gelu)
+    e_mlp = MessageMLP(node_dims * 2 + edge_dims, edge_dims; gelu)
+    ff = PositionWiseFF(node_dims, node_dims; hidden_dims, gelu)
 
     return EncoderLayer(
         m_mlp, e_mlp, ff,
@@ -29,8 +29,8 @@ function EncoderLayer(node_dims::Int, edge_dims::Int; hidden_dims::Int=node_dims
     )
 end
 
-EncoderLayer(dims::Pair{Int,Int}; hidden_dims::Int=first(dims)*4, scale::Real=30) =
-    EncoderLayer(first(dims), last(dims); hidden_dims, scale)
+EncoderLayer(dims::Pair{Int,Int}; hidden_dims::Int=first(dims)*4, scale::Real=30, gelu=Lux.gelu) =
+    EncoderLayer(first(dims), last(dims); hidden_dims, scale, gelu)
 
 function Lux.initialstates(rng::Random.AbstractRNG, l::EncoderLayer)
     return (
