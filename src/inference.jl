@@ -80,6 +80,13 @@ end
 
 # --- sampling per-step helpers ----------------------------------------------------------------
 
+# Each step starts from the encoder nodes. Keep the output of each decoder layer
+# for later neighbours at the same depth, reusing these buffers across positions.
+function _sampling_inputs(decoder, node, edge, seq, neighbor_idxs, node_mask, causal_mask)
+    buffers = ntuple(_ -> zero(node), length(decoder))
+    return (; node, edge, seq, neighbor_idxs, node_mask, causal_mask, enc_node=node, buffers)
+end
+
 # Optional per-position constraints, dispatched on presence so the loop body has no branches.
 _apply_bias(l, ::Nothing, pos, b) = l
 _apply_bias(l, bias::AbstractArray, pos, b) = l .+ view(bias, :, pos, b)
@@ -146,16 +153,12 @@ function sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput;
     temp = eltype(h_E0)(temperature)
     S_indices = zeros(Int, N, B)            # output bookkeeping stays on the host
     h_S = _zeros_like(h_V_enc, eltype(h_V_enc), C_node, N, B)
-    h_V, h_E = h_V_enc, h_E_enc
+    dec_in = _sampling_inputs(model.decoder, h_V_enc, h_E_enc, h_S, E_idx, input.mask, mask_bw)
     st_dec, st_out = st.decoder, st.W_out
 
     for i in 1:N
         t_pos = order[i, :]
-        # `t` inside the inputs makes each DecoderLayer run its autoregressive step, so the decoder
-        # Chain runs forward natively (see decoder_layer.jl `_decoder_apply`).
-        dec_out, st_dec = model.decoder(
-            (; node=h_V, edge=h_E, seq=h_S, neighbor_idxs=E_idx, node_mask=input.mask, causal_mask=mask_bw, enc_node=h_V_enc, t=t_pos),
-            ps.decoder, st_dec)
+        dec_out, st_dec = model.decoder((; dec_in..., t=t_pos), ps.decoder, st_dec)
         h_V = dec_out.node
 
         t_global = t_pos .+ (0:(B - 1)) .* N
@@ -174,16 +177,24 @@ end
 
 # Group a decoding order into tied groups: positions in a user tied-group are decoded together,
 # everything else is a singleton. Pure host bookkeeping (runs once).
-function _tied_groups(driver_order, tied_positions)
+function _tied_groups(driver_order, tied_positions; ordered_ties=false)
     tied = tied_positions === nothing ? Vector{Int}[] : tied_positions
     groups = Vector{Int}[]
-    seen = Set{Int}()
+    seen = falses(length(driver_order))
+    if ordered_ties
+        # Check the supplied groups before traversal can skip a repeated position.
+        for grp in tied, pos in grp
+            seen[pos] && throw(ArgumentError("ordered ties require each position to appear at most once"))
+            seen[pos] = true
+        end
+        fill!(seen, false)
+    end
     for pos in driver_order
-        pos in seen && continue
+        seen[pos] && continue
         grp = _find_tied_group(pos, tied)
         push!(groups, grp)
         for p in grp
-            push!(seen, p)
+            seen[p] = true
         end
     end
     return groups
@@ -193,12 +204,13 @@ function _find_tied_group(pos, tied)
     return idx === nothing ? [pos] : tied[idx]
 end
 
-# Group-aware decoding rank: every member of the g-th decoded group gets rank g, so tied members
-# share a rank (invisible to each other) while earlier groups are visible — the tied causal mask.
-function _group_rank(groups, N, B)
+# Equal ranks hide peers. A distinct rank per step exposes earlier members' hidden states.
+function _group_rank(groups, N, B; ordered_ties=false)
     rank = zeros(Int, N, B)
+    step = 0
     for (g, grp) in enumerate(groups), pos in grp
-        @views rank[pos, :] .= g
+        step += 1
+        @views rank[pos, :] .= ordered_ties ? step : g
     end
     return rank
 end
@@ -228,18 +240,23 @@ function _select_group!(S_indices, h_S, pooled, epsilon, W_s, group, driver, tem
 end
 
 """
-    tied_sample(model, ps, st, input; tied_positions=nothing, temperature=0.1,
+    tied_sample(model, ps, st, input; tied_positions=nothing, ordered_ties=false, temperature=0.1,
                 rng=Random.default_rng(), omit_AA_mask=nothing, bias_by_res=nothing, chain_mask=nothing)
 
 Autoregressive sampling with tied positions, enforcing identical residues across symmetric chains
-(homo-oligomer design). Positions in a tied group are decoded together: their logits are pooled and
-averaged, then a single amino acid is chosen and written to every member. Shares the state-complete
+(homo-oligomer design). By default, group members cannot use one another's decoder states.
+With `ordered_ties=true`, later members can use earlier members' decoder states in the listed order.
+List each position at most once. The group's sequence embeddings stay hidden until its
+logits have been averaged and one amino acid chosen for all members. Shares the state-complete
 convention and prep (incl. `W_e`) with `sample`. Returns `(S_indices, st)`.
 """
 function tied_sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput;
                      tied_positions::Union{Nothing,Vector{Vector{Int}}}=nothing,
+                     ordered_ties::Bool=false,
                      temperature=0.1, rng=Random.default_rng(),
                      omit_AA_mask=nothing, bias_by_res=nothing, chain_mask=nothing)
+    # The first batch element determines group order for the whole batch.
+    groups = _tied_groups(Array(input.decoding_order)[:, 1], tied_positions; ordered_ties)
     st = _ensure_state(model, st, input; rng)
     E_idx = st.E_idx
     K, N, B = size(E_idx)
@@ -255,24 +272,20 @@ function tied_sample(model::ProteinMPNN, ps, st, input::ProteinMPNNInput;
         ps.encoder, st.encoder
     )
 
-    # Tied groups from the (first batch's) decoding order; a group-aware static causal mask means
-    # tied members can't see each other and decode_step just slices column t per step.
-    groups = _tied_groups(Array(input.decoding_order)[:, 1], tied_positions)
-    mask_bw = _causal_mask(_to_device_like(E_idx, _group_rank(groups, N, B)), E_idx, mask_attend)
+    ranks = _group_rank(groups, N, B; ordered_ties)
+    mask_bw = _causal_mask(_to_device_like(E_idx, ranks), E_idx, mask_attend)
 
     temp = eltype(h_E0)(temperature)
     S_indices = zeros(Int, N, B)
     h_S = _zeros_like(h_V_enc, eltype(h_V_enc), C_node, N, B)
-    h_V, h_E = h_V_enc, h_E_enc
+    dec_in = _sampling_inputs(model.decoder, h_V_enc, h_E_enc, h_S, E_idx, input.mask, mask_bw)
     st_dec, st_out = st.decoder, st.W_out
 
     for group in groups
         pooled = _zeros_like(h_V_enc, eltype(h_V_enc), 21, B)
         for pos in group
             t_pos = fill(pos, B)
-            dec_out, st_dec = model.decoder(
-                (; node=h_V, edge=h_E, seq=h_S, neighbor_idxs=E_idx, node_mask=input.mask, causal_mask=mask_bw, enc_node=h_V_enc, t=t_pos),
-                ps.decoder, st_dec)
+            dec_out, st_dec = model.decoder((; dec_in..., t=t_pos), ps.decoder, st_dec)
             h_V = dec_out.node
             t_global = t_pos .+ (0:(B - 1)) .* N
             h_V_pos = reshape(reshape(h_V, C_node, N * B)[:, t_global], C_node, 1, B)
