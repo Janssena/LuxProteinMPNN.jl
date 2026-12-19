@@ -61,7 +61,7 @@ def py_positional_buckets(offset, chain_mask):
 """
 
 include(joinpath(@__DIR__, "python_helpers.jl"))   # to_py, sync_* (Julia -> PyTorch)
-include(joinpath(@__DIR__, "test_utils.jl"))       # ref-Julia sync + (C,N,B) <-> ref conversions
+include(joinpath(@__DIR__, "testutils.jl"))        # ref-Julia sync + (C,N,B) <-> ref conversions
 
 # Reference pure-Julia implementation 
 # e.g. EdgeProjection / feed-forward, and by the benchmarks).

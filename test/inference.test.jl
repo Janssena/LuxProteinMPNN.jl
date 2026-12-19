@@ -1,20 +1,18 @@
 # Tests for src/inference.jl — score / sample / tied_sample / conditional_logits+probs / unconditional_logits+probs.
-if !@isdefined(TEST_SETUP_LOADED)
-    let d = @__DIR__
-        while !isfile(joinpath(d, "testsetup.jl")) && d != dirname(d); d = dirname(d); end
-        include(joinpath(d, "testsetup.jl"))
-    end
-end
+# Run without either reference checkout with `julia --project=. test/inference.test.jl`.
+using Test, Lux, Random, LuxProteinMPNN
+import LuxProteinMPNN: update_state
 
 @testset "inference" begin
     C, K, N, B = 128, 8, 10, 3
-    sm = synced_models(; C, K)
-    model, ps, st = sm.model, sm.ps, sm.st
-    X = randn(sm.rng, Float32, 3, 4, N, B)
+    rng = Random.default_rng(); Random.seed!(rng, 42)
+    model = LuxProteinMPNN.ProteinMPNN(C, C; k_neighbors=K)
+    ps, st = Lux.setup(rng, model)
+    X = randn(rng, Float32, 3, 4, N, B)
     mask = trues(N, B)
     residue_idx = stack([collect(1:N) for _ in 1:B], dims=2)
     chain_idx = ones(Int, N, B)
-    S = rand(sm.rng, 1:21, N, B)
+    S = rand(rng, 1:21, N, B)
     valid_logits(l) = size(l) == (21, N, B) && all(isfinite, l) &&
         all(abs.(sum(exp.(Lux.logsoftmax(l; dims=1)); dims=1) .- 1.0f0) .< 1.0f-4)
     valid_probs(p) = size(p) == (21, N, B) && all(isfinite, p) && all(≥(0.0f0), p) &&
